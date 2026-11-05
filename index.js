@@ -10,7 +10,23 @@ const db = new DB();
 const app = express();
 const oauth = new OAuthServer({
   model: createModel(db),
+  ...lifetimesFromEnvironment(),
 });
+
+function lifetimesFromEnvironment() {
+  const lifetimes = {};
+  const variables = {
+    ACCESS_TOKEN_LIFETIME: "accessTokenLifetime",
+    REFRESH_TOKEN_LIFETIME: "refreshTokenLifetime",
+    AUTHORIZATION_CODE_LIFETIME: "authorizationCodeLifetime",
+  };
+  for (const [variable, option] of Object.entries(variables)) {
+    if (process.env[variable]) {
+      lifetimes[option] = Number(process.env[variable]);
+    }
+  }
+  return lifetimes;
+}
 
 app.set("view engine", "ejs");
 app.set("views", "./views");
@@ -90,5 +106,12 @@ app.use(function (err, req, res, next) {
   res.json({ error: err.message });
 });
 
-app.listen(8080);
-console.debug("[Provider]: listens to http://localhost:8080");
+if (require.main === module) {
+  const server = app.listen(process.env.PORT || 8080, function () {
+    console.debug(
+      `[Provider]: listens to http://localhost:${server.address().port}`
+    );
+  });
+}
+
+module.exports = app;
