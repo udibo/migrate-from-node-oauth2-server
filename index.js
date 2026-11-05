@@ -5,6 +5,7 @@ const express = require("express");
 const OAuthServer = require("@node-oauth/express-oauth-server");
 const createModel = require("./model");
 const DB = require("./db");
+const seed = require("./seed");
 
 const db = new DB();
 const app = express();
@@ -31,18 +32,13 @@ function lifetimesFromEnvironment() {
 app.set("view engine", "ejs");
 app.set("views", "./views");
 
-db.saveClient({
-  id: process.env.CLIENT_ID,
-  secret: process.env.CLIENT_SECRET,
-  grants: ["authorization_code", "refresh_token"],
-  redirectUris: [process.env.REDIRECT_URI],
-});
+for (const client of seed.clients) {
+  db.saveClient(client);
+}
 
-db.saveUser({
-  id: process.env.USER_ID,
-  username: process.env.OAUTH_USERNAME,
-  password: process.env.OAUTH_PASSWORD,
-});
+for (const user of seed.users) {
+  db.saveUser(user);
+}
 
 app.use(bodyParser.json());
 app.use(bodyParser.urlencoded({ extended: false }));
