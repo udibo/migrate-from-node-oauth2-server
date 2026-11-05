@@ -15,6 +15,22 @@ the examples repository of `@node-oauth/oauth2-server`:
 `.env.example`, `db.js`, `index.js`, `model.js`, `package.json` and
 `package-lock.json` come from `authorization-code/provider/`. `README.md` is
 `authorization-code/README.md`, one directory up, which covers the provider
-and the upstream client application. The client
-(`authorization-code/client/`) is not copied. All of these files are unchanged
-here; later commits record every change made to them.
+and the upstream client application. All of these files are unchanged in the
+first commit; later commits record every change made to them.
+
+## From upstream's client
+
+Upstream's client application (`authorization-code/client/`) is not part of
+this repository, with one exception. `views/authorize.ejs` is a copy of
+`authorization-code/client/views/authorize.ejs` at the same commit, added
+after the first commit because the provider renders an `authorize` view it
+does not include. It differs from upstream's file in three places:
+
+1. The form posts to `/oauth/authorize` on this server, instead of
+   `<%= authServer %>/oauth/authorize`.
+2. The hidden `response_type` field carries the request's `response_type`
+   (`<%= responseType %>`), instead of the fixed `code`.
+3. The `/styles.css` stylesheet link is removed; the provider serves no
+   stylesheet.
+
+Later commits record any further change to it.
