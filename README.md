@@ -642,8 +642,9 @@ tenant that holds synthetic users only. It needs:
 
 - **the app's registration**, as in
   [Point it at a Udibo tenant](#point-it-at-a-udibo-tenant), with one
-  difference: its callback URL is an `http` loopback URL, such as
-  `http://127.0.0.1:8080/callback`. The tests serve the app over plain HTTP
+  difference: it is a **Development** application, whose callback URL is an
+  `http` loopback URL, such as `http://127.0.0.1:8080/callback`. A Production
+  application accepts only `https` callbacks for a web app. The tests serve the app over plain HTTP
   on `127.0.0.1`, and the app marks its session cookie `Secure` whenever the
   callback is `https`, so with an `https` callback no session survives and the
   sign-in tests fail. The tests never follow the callback URL themselves, so
