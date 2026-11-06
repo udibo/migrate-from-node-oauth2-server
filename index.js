@@ -1,200 +1,305 @@
-require("dotenv").config();
-const crypto = require("crypto");
 const path = require("path");
-const bodyParser = require("body-parser");
 const cors = require("cors");
 const ejs = require("ejs");
 const express = require("express");
 const session = require("express-session");
 const MemoryStore = require("memorystore")(session);
-const { ExpressAuthorizationServer } = require("@udibo/oauth2/express/authorization-server");
+const oauthClient = require("@udibo/oauth2/client");
 const { ExpressResourceServer } = require("@udibo/oauth2/express/resource-server");
-const grants = require("@udibo/oauth2/server/authorization");
-const {
-  AuthorizationCodeService,
-  ClientService,
-  TokenStore,
-  UserService,
-  tokenGenerator,
-  tokenPolicy,
-} = require("./model");
-const DB = require("./db");
-const seed = require("./seed");
+const { JwksTokenReader } = require("@udibo/oauth2/server/resource");
 
-const db = new DB();
-const app = express();
+const MAX_PENDING_SIGN_INS = 10;
+const PENDING_SIGN_IN_SECONDS = 10 * 60;
+const DEFAULT_SESSION_TTL_SECONDS = 8 * 60 * 60;
+const STORE_CHECK_PERIOD_SECONDS = 60;
 
-function lifetime(variable, fallback) {
-  const seconds = Number(process.env[variable]);
-  return seconds > 0 ? seconds : fallback;
+function required(name) {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`Set ${name} (see .env.example)`);
+  }
+  return value;
 }
 
-const issuer = process.env.ISSUER || `http://localhost:${process.env.PORT || 8080}`;
-const clientService = new ClientService(db);
-const userService = new UserService(db);
-const tokenService = new TokenStore(db);
-const authorizationCodeService = new AuthorizationCodeService(db, {
-  lifetime: lifetime("AUTHORIZATION_CODE_LIFETIME", 5 * 60),
-});
-const services = {
-  clientService,
-  tokenService,
-  authorizationCodeService,
-  tokenPolicy: tokenPolicy({
-    accessTokenLifetime: lifetime("ACCESS_TOKEN_LIFETIME", 60 * 60),
-    refreshTokenLifetime: lifetime("REFRESH_TOKEN_LIFETIME", 60 * 60 * 24 * 14),
-  }),
-  tokenGenerator: tokenGenerator(),
+function seconds(name, fallback) {
+  const value = Number(process.env[name]);
+  return value > 0 ? value : fallback;
+}
+
+// TRUST_PROXY takes what Express's "trust proxy" setting takes: true, a hop
+// count, or addresses and names such as "loopback".
+function trustProxy(value) {
+  if (value === "true" || value === "false") {
+    return value === "true";
+  }
+  return /^\d+$/.test(value) ? Number(value) : value;
+}
+
+// Return a path on this site, or nothing for a value that would leave it.
+function localPath(value) {
+  const placeholder = "http://local.invalid";
+  if (typeof value !== "string" || !value) {
+    return undefined;
+  }
+  let url;
+  try {
+    url = new URL(value, placeholder);
+  } catch {
+    return undefined;
+  }
+  // Dot segments can normalize to a protocol-relative path such as //host.
+  if (url.origin !== placeholder || url.pathname.charAt(1) === "/") {
+    return undefined;
+  }
+  return url.pathname + url.search;
+}
+
+// Pending sign-ins live in the browser's own session, so a callback is only
+// accepted from the browser that started it.
+function sessionAuthRequests(req) {
+  const pending = () => req.session.authRequests || {};
+  const has = (state) => Object.prototype.hasOwnProperty.call(pending(), state);
+
+  return {
+    get: (state) => (has(state) ? pending()[state] : null),
+    set(state, record) {
+      const records = (req.session.authRequests = pending());
+      const states = Object.keys(records);
+      for (const old of states.slice(0, Math.max(0, states.length - MAX_PENDING_SIGN_INS + 1))) {
+        delete records[old];
+      }
+      records[state] = record;
+    },
+    take(state) {
+      if (!has(state)) {
+        return null;
+      }
+      const record = pending()[state];
+      delete pending()[state];
+      return record;
+    },
+    delete(state) {
+      if (has(state)) {
+        delete pending()[state];
+      }
+    },
+    clear() {
+      delete req.session.authRequests;
+    },
+  };
+}
+
+function regenerate(req) {
+  return new Promise((resolve, reject) => {
+    req.session.regenerate((error) => (error ? reject(error) : resolve()));
+  });
+}
+
+function destroy(req) {
+  return new Promise((resolve, reject) => {
+    req.session.destroy((error) => (error ? reject(error) : resolve()));
+  });
+}
+
+const issuer = required("AUTH_ISSUER");
+const postLogoutRedirectUri = process.env.AUTH_POST_LOGOUT_REDIRECT_URI;
+const sessionTtlSeconds = seconds("SESSION_TTL_SECONDS", DEFAULT_SESSION_TTL_SECONDS);
+
+// The app is served over https wherever its registered callback is.
+const cookieOptions = {
+  httpOnly: true,
+  sameSite: "lax",
+  secure: new URL(required("AUTH_REDIRECT_URI")).protocol === "https:",
 };
 
-const oauth = new ExpressAuthorizationServer({
-  resolve: () => ({
-    services,
-    issuer,
-    authorizationEndpoint: issuer + "/oauth/authorize",
-    tokenEndpoint: issuer + "/oauth/token",
-    revocationEndpoint: issuer + "/oauth/revoke",
-    introspectionEndpoint: issuer + "/oauth/introspect",
-  }),
-  canIntrospectToken: (client, token) =>
-    client.confidential === true && client.id === token.client.id,
-  grants: {
-    authorizationCode: new grants.AuthorizationCodeGrant({ allowRefreshToken: true }),
-    refreshToken: new grants.RefreshTokenGrant(),
-  },
+// The identity provider signs users in; this app is one of its clients.
+const client = new oauthClient.DirectClient({
+  issuer,
+  clientId: required("AUTH_CLIENT_ID"),
+  clientSecret: required("AUTH_CLIENT_SECRET"),
+  redirectUri: required("AUTH_REDIRECT_URI"),
+  scope: process.env.AUTH_SCOPE || "openid profile",
+});
+
+// /protected accepts the provider's JWT access tokens issued for this API.
+const tokenReader = new JwksTokenReader({
+  issuer,
+  audience: required("AUTH_AUDIENCE"),
+  getClient: (claims) => ({ id: String(claims.client_id) }),
+  getUser: (claims) => (claims.sub ? { id: claims.sub } : undefined),
 });
 
 const resource = new ExpressResourceServer({
-  resolve: () => ({ services: { tokenService } }),
+  resolve: () => ({ services: { tokenService: tokenReader } }),
+  realm: "migrate-from-node-oauth2-server",
 });
 
-for (const client of seed.clients) {
-  db.saveClient(client);
+async function userInfo(accessToken) {
+  const metadata = await client.discover();
+  if (!metadata.userinfo_endpoint) {
+    throw new Error("The identity provider advertises no userinfo_endpoint");
+  }
+  const response = await fetch(metadata.userinfo_endpoint, {
+    headers: { authorization: `Bearer ${accessToken}` },
+  });
+  if (!response.ok) {
+    throw new Error(`userinfo answered ${response.status}`);
+  }
+  return response.json();
 }
 
-for (const user of seed.users) {
-  db.saveUser(user);
+function signInFailed(res) {
+  return res.status(400).send("Sign-in did not complete. Start again from the sign-in page.");
 }
 
-app.use(cors());
+const app = express();
 
-const signInLifetime = lifetime("SIGN_IN_LIFETIME", 10 * 60);
+if (process.env.TRUST_PROXY) {
+  app.set("trust proxy", trustProxy(process.env.TRUST_PROXY));
+}
+
+// Sessions expire, and the store drops them once they have.
+const sessionStore = new MemoryStore({
+  checkPeriod: Math.min(sessionTtlSeconds, STORE_CHECK_PERIOD_SECONDS) * 1000,
+});
+app.locals.sessionStore = sessionStore;
 
 app.use(session({
-  secret: process.env.SESSION_SECRET || "development-only-secret",
+  secret: required("SESSION_SECRET"),
+  store: sessionStore,
   resave: false,
   saveUninitialized: false,
-  store: new MemoryStore({ checkPeriod: 60 * 1000 }),
-  cookie: { httpOnly: true, sameSite: "lax", maxAge: signInLifetime * 1000 },
+  cookie: { maxAge: sessionTtlSeconds * 1000, ...cookieOptions },
 }));
 
-// Read the request the way the authorization server does, so the page names
-// the client and scope it will grant, not a value Express's query parser chose.
-function authorizationRequest(req) {
-  return new URL(req.originalUrl, issuer).searchParams;
-}
-
-function renderAuthorizePage(req) {
-  const params = authorizationRequest(req);
-  const request = { id: crypto.randomUUID(), returnTo: req.originalUrl };
-  req.session.authorization = request;
-  return ejs.renderFile(path.join(__dirname, "views", "authorize.ejs"), {
-    client: { id: params.get("client_id") },
-    requestedScope: params.get("scope") || "read",
-    consent: request.id,
-  }).then((html) => new Response(html, {
-    status: 200,
-    headers: { "content-type": "text/html; charset=utf-8" },
-  }));
-}
-
-async function authenticateUser(req) {
-  const decided = req.session.authorization;
-  if (decided && decided.decision && decided.returnTo === req.originalUrl) {
-    delete req.session.authorization;
-    if (decided.decision !== "allow") {
-      return null;
+// Start a sign-in at the identity provider, with PKCE and state.
+app.get("/login", async (req, res, next) => {
+  try {
+    // A session that only waits for a sign-in lives as long as the sign-in may.
+    if (!req.session.user) {
+      req.session.cookie.maxAge = Math.min(PENDING_SIGN_IN_SECONDS, sessionTtlSeconds) * 1000;
     }
-    const user = await userService.get(decided.userId);
-    return user
-      ? {
-          user,
-          reauthenticated: true,
-          authenticationContext: { auth_time: decided.authTime, amr: ["pwd"] },
-        }
-      : null;
+    const redirect = await client.login({
+      returnTo: localPath(req.query.redirect) || "/home",
+      authRequestStorage: sessionAuthRequests(req),
+    });
+    res.redirect(redirect.url);
+  } catch (error) {
+    next(error);
   }
-  return renderAuthorizePage(req);
-}
+});
 
-app.post(
-  "/oauth/authorize",
-  bodyParser.urlencoded({ extended: false }),
-  function (req, res, next) {
-    const pending = req.session.authorization;
-    if (!pending || pending.decision || pending.id !== req.body.consent) {
-      return res.status(400).json({ error: "This authorization request has expired" });
-    }
-
-    if (req.body.allow !== "true") {
-      pending.decision = "deny";
-      return res.redirect(303, pending.returnTo);
-    }
-
-    userService.getAuthenticated(req.body.username, req.body.password).then((user) => {
-      if (!user) {
-        return res.status(401).json({ error: "Invalid credentials" });
+async function completeSignIn(req) {
+  const params = new URL(req.originalUrl, "http://local.invalid").searchParams;
+  const code = params.get("code");
+  const state = params.get("state");
+  const authRequests = sessionAuthRequests(req);
+  try {
+    await client.verifyAuthorizationResponseIssuer(params);
+    if (!code || !state || params.has("error")) {
+      if (state) {
+        authRequests.delete(state);
       }
-
-      req.session.regenerate((error) => {
-        if (error) {
-          return next(error);
-        }
-        req.session.authorization = {
-          ...pending,
-          decision: "allow",
-          userId: user.id,
-          authTime: Math.floor(Date.now() / 1000),
-        };
-        res.redirect(303, pending.returnTo);
-      });
-    }, next);
+      return undefined;
+    }
+    const result = await client.exchangeAuthorizationCode(code, state, {
+      authRequestStorage: authRequests,
+    });
+    return { result, claims: await userInfo(result.tokens.accessToken) };
+  } catch (error) {
+    if (oauthClient.isOAuth2Error(error)) {
+      return undefined;
+    }
+    throw error;
   }
-);
+}
 
-app.use("/oauth", oauth.routes({
-  authenticateUser,
-  handleConsent: async () => ({ approved: true }),
-}));
+// Finish a sign-in the identity provider sent back.
+app.get("/callback", async (req, res, next) => {
+  try {
+    const signedIn = await completeSignIn(req);
+    if (!signedIn) {
+      return signInFailed(res);
+    }
+    // Start a new session at sign-in so an earlier session id cannot be reused.
+    await regenerate(req);
+    req.session.user = {
+      id: signedIn.claims.sub,
+      username: signedIn.claims.preferred_username || signedIn.claims.sub,
+    };
+    req.session.idToken = signedIn.result.tokens.idToken;
+    res.redirect(localPath(signedIn.result.returnTo) || "/home");
+  } catch (error) {
+    next(error);
+  }
+});
 
-app.get("/.well-known/oauth-authorization-server", oauth.metadataHandler());
+app.get("/home", async (req, res, next) => {
+  if (!req.session.user) {
+    return res.redirect("/login?redirect=" + encodeURIComponent("/home"));
+  }
+  try {
+    res.send(await ejs.renderFile(path.join(__dirname, "views", "home.ejs"), {
+      username: req.session.user.username,
+    }));
+  } catch (error) {
+    next(error);
+  }
+});
 
-app.use(bodyParser.json());
-app.use(bodyParser.urlencoded({ extended: false }));
+// Sign out of this app, then of the identity provider when it says how.
+app.post("/logout", async (req, res, next) => {
+  const idToken = req.session.idToken;
+  try {
+    await destroy(req);
+    res.clearCookie("connect.sid", cookieOptions);
+    await client.discover();
+    const endSession = client.endSessionEndpoint;
+    if (!endSession) {
+      return res.redirect("/public");
+    }
+    const url = new URL(endSession);
+    url.searchParams.set("client_id", client.clientId);
+    if (idToken) {
+      url.searchParams.set("id_token_hint", idToken);
+    }
+    if (postLogoutRedirectUri) {
+      url.searchParams.set("post_logout_redirect_uri", postLogoutRedirectUri);
+    }
+    res.redirect(url.href);
+  } catch (error) {
+    next(error);
+  }
+});
 
-app.get("/protected", resource.protect(), function (req, res) {
-  const { user } = resource.getContext(res);
+// The API stays open to any origin, as it was; it reads no cookie.
+app.options(["/protected", "/public"], cors());
+
+app.get("/protected", cors(), resource.protect(), (req, res) => {
+  const { client: caller, user } = resource.getContext(res);
   res.json({
     message: "Protected resource accessed",
-    accessedBy: user ? user.id : "unknown",
+    accessedBy: user ? user.id : caller.id,
   });
 });
 
-app.get("/public", function (req, res) {
+app.get("/public", cors(), (req, res) => {
   res.json({ message: "This is a public resource" });
 });
 
-app.use(function (err, req, res, next) {
-  res.status(err.status || 500);
-  res.json({ error: err.status ? err.message : "Internal server error" });
+// Answer an unexpected error without its details.
+app.use((error, req, res, next) => {
+  console.error(error);
+  if (res.headersSent) {
+    return next(error);
+  }
+  return res.status(500).send("Something went wrong.");
 });
 
+module.exports = app;
+
 if (require.main === module) {
-  const server = app.listen(process.env.PORT || 8080, function () {
-    console.debug(
-      `[Provider]: listens to http://localhost:${server.address().port}`
-    );
+  const server = app.listen(process.env.PORT || 8080, () => {
+    console.debug(`Listening on http://127.0.0.1:${server.address().port}`);
   });
 }
-
-module.exports = app;
