@@ -12,6 +12,11 @@ module.exports = {
       grants: ["authorization_code", "refresh_token"],
       redirectUris: ["http://localhost:3002/callback"],
     },
+    {
+      id: "public-client",
+      grants: ["authorization_code", "refresh_token"],
+      redirectUris: ["http://localhost:3004/callback"],
+    },
   ],
   users: [
     { id: "user-alice", username: "alice", password: "alice-password" },

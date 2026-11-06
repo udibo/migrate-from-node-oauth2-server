@@ -20,6 +20,7 @@ const OTHER_CLIENT = {
   secret: "other-secret",
   redirectUri: "http://localhost:3002/callback",
 };
+const PUBLIC_CLIENT = { id: "public-client", redirectUri: "http://localhost:3004/callback" };
 const ALICE = { id: "user-alice", username: "alice", password: "alice-password" };
 const LIFETIME_SECONDS = 3;
 const ISSUER = "http://issuer.test";
@@ -90,7 +91,8 @@ function hiddenFields(html) {
 }
 
 function authorizeRequest(params, cookie) {
-  return fetch(`${baseUrl}/oauth/authorize?${new URLSearchParams(params)}`, {
+  const query = typeof params === "string" ? params : new URLSearchParams(params);
+  return fetch(`${baseUrl}/oauth/authorize?${query}`, {
     redirect: "manual",
     headers: cookie ? { cookie } : {},
   });
@@ -189,6 +191,7 @@ before(async () => {
   process.env.ACCESS_TOKEN_LIFETIME = String(LIFETIME_SECONDS);
   process.env.REFRESH_TOKEN_LIFETIME = String(LIFETIME_SECONDS);
   process.env.AUTHORIZATION_CODE_LIFETIME = String(LIFETIME_SECONDS);
+  process.env.SIGN_IN_LIFETIME = String(LIFETIME_SECONDS);
   const app = require("../index.js");
   await new Promise((resolve) => {
     server = app.listen(0, "127.0.0.1", resolve);
@@ -222,6 +225,40 @@ describe("authorization page", () => {
       html,
       /<strong>Scope:<\/strong> read &lt;script&gt;alert\(&#39;x&#39;\)&lt;\/script&gt;/
     );
+  });
+
+  test("names the client and scope the server reads, however the query is split", async () => {
+    const decoys = ["client_id%5B%5D=example-client", "scope%5B%5D=read"];
+    while (decoys.length < 1000) {
+      decoys.push(`filler${decoys.length}=`);
+    }
+    const params = authorizeParams({
+      client_id: OTHER_CLIENT.id,
+      redirect_uri: OTHER_CLIENT.redirectUri,
+      scope: "read write",
+    });
+    const query = `${decoys.join("&")}&${new URLSearchParams(params)}`;
+    const page = await authorizeRequest(query);
+    assert.equal(page.status, 200);
+    const html = await page.text();
+    assert.match(html, /<strong>Client:<\/strong> other-client</);
+    assert.match(html, /<strong>Scope:<\/strong> read write</);
+
+    const cookie = sessionCookie(page);
+    const form = await post(
+      "/oauth/authorize",
+      { ...hiddenFields(html), username: ALICE.username, password: ALICE.password, allow: "true" },
+      { cookie }
+    );
+    const back = await fetch(new URL(form.headers.get("location"), baseUrl), {
+      redirect: "manual",
+      headers: { cookie: sessionCookie(form) },
+    });
+    const code = callbackOf(back, OTHER_CLIENT.redirectUri).get("code");
+    const tokens = await json(
+      await exchangeCode(code, { client: OTHER_CLIENT, redirectUri: OTHER_CLIENT.redirectUri })
+    );
+    assert.equal(tokens.body.scope, "read write");
   });
 
   test("checks the client before it renders", async () => {
@@ -314,6 +351,25 @@ describe("authorization", () => {
 
     const original = await authorizeRequest(params, approved);
     assert.equal(original.status, 200, "rendering the other request spent the approval");
+  });
+
+  for (const control of [{ prompt: "login" }, { max_age: "0" }, { max_age: "60" }, { prompt: "consent" }]) {
+    test(`issues a code for ${new URLSearchParams(control)}, since every approval takes the password`, async () => {
+      const callback = callbackOf(await submitAuthorizePage(authorizeParams(control)));
+      assert.ok(callback.get("code"), callback.get("error_description"));
+    });
+  }
+
+  test("answers prompt=none with login_required instead of the page", async () => {
+    const callback = callbackOf(await authorizeRequest(authorizeParams({ prompt: "none" })));
+    assert.equal(callback.get("error"), "login_required");
+  });
+
+  test("keeps a pending sign-in for the sign-in lifetime only", async () => {
+    const page = await authorizeRequest(authorizeParams());
+    const expires = Date.parse(page.headers.get("set-cookie").match(/Expires=([^;]+)/)[1]);
+    const seconds = (expires - Date.now()) / 1000;
+    assert.ok(seconds > 0 && seconds <= LIFETIME_SECONDS + 1, `the cookie expires in ${seconds}s`);
   });
 
   test("refuses a request without state, returning the error to the client", async () => {
@@ -688,6 +744,28 @@ describe("revocation and introspection", () => {
     assert.deepEqual(other.body, { active: false });
   });
 
+  test("describes nothing to a public client, even its own token", async () => {
+    const params = authorizeParams({
+      client_id: PUBLIC_CLIENT.id,
+      redirect_uri: PUBLIC_CLIENT.redirectUri,
+    });
+    const code = callbackOf(await submitAuthorizePage(params), PUBLIC_CLIENT.redirectUri).get("code");
+    const tokens = await json(
+      await post("/oauth/token", {
+        grant_type: "authorization_code",
+        client_id: PUBLIC_CLIENT.id,
+        code,
+        redirect_uri: PUBLIC_CLIENT.redirectUri,
+        code_verifier: VERIFIER,
+      })
+    );
+    assert.equal(tokens.status, 200);
+    const result = await json(
+      await post("/oauth/introspect", { token: tokens.body.access_token, client_id: PUBLIC_CLIENT.id })
+    );
+    assert.deepEqual(result.body, { active: false });
+  });
+
   test("publishes its metadata", async () => {
     const result = await json(await fetch(baseUrl + "/.well-known/oauth-authorization-server"));
     assert.equal(result.status, 200);
@@ -698,7 +776,10 @@ describe("revocation and introspection", () => {
 });
 
 describe("expiry", () => {
-  test("expires codes, access tokens and refresh tokens after their lifetime", async () => {
+  test("expires codes, access tokens, refresh tokens and pending sign-ins after their lifetime", async () => {
+    const pending = await authorizeRequest(authorizeParams());
+    const pendingCookie = sessionCookie(pending);
+    const pendingFields = hiddenFields(await pending.text());
     const code = await authorizationCode();
     const tokens = await userTokens();
     assert.equal((await getProtected(tokens.access_token)).status, 200);
@@ -716,5 +797,12 @@ describe("expiry", () => {
     const refreshed = await json(await refresh(tokens.refresh_token));
     assert.equal(refreshed.status, 400);
     assert.equal(refreshed.body.error, "invalid_grant");
+
+    const late = await post(
+      "/oauth/authorize",
+      { ...pendingFields, username: ALICE.username, password: ALICE.password, allow: "true" },
+      { cookie: pendingCookie }
+    );
+    assert.equal(late.status, 400);
   });
 });

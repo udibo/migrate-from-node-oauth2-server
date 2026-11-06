@@ -117,6 +117,8 @@ and `@node-oauth/oauth2-server` with
 - `model.js` holds in-memory implementations of the package's service
   interfaces, over the maps in `db.js`. `contract/stores.test.mjs` runs them
   through the package's contract suites.
+- `seed.js` gains `public-client`, a client with no secret, so the tests can
+  show what a public client may and may not do.
 
 The app stays CommonJS. It loads the package, which is ESM only, with
 `require()`, and that is why it needs Node.js 22.12 or later. Step 1 pins
@@ -147,9 +149,11 @@ Sign-in and consent stay one form, as in step 0, but the decision is no
 longer posted to the authorization endpoint with the request's parameters.
 
 1. `GET /oauth/authorize` checks the client, the redirect URI, `state`,
-   `response_type` and the PKCE challenge before it renders anything. The
-   page then carries only an id for this request, which the session keeps
-   with the exact authorize URL.
+   `response_type`, and the method and format of a PKCE challenge before it
+   renders anything. A request without a challenge still gets the page, and
+   is refused once the user has approved it. The page names the client and
+   scope as the server reads them from the URL, and carries only an id for
+   this request, which the session keeps with the exact authorize URL.
 2. The form posts the id, the user's credentials and the button to
    `POST /oauth/authorize`. A post whose id the session did not issue is
    refused with 400; that id is the form's CSRF token. A wrong password is
@@ -160,12 +164,16 @@ longer posted to the authorization endpoint with the request's parameters.
 4. On that second visit, `authenticateUser` spends the decision if it is for
    that exact URL, and the server redirects to the client with a code, or
    with `error=access_denied`. Any other request finds no decision and gets
-   the page.
+   the page. Since the user has just typed their password, it reports a
+   fresh sign-in (`reauthenticated`, with `auth_time` and `amr: ["pwd"]`),
+   and `handleConsent` approves what the form approved.
 
 The decision is never read from the authorize URL's query, because the client
-builds that URL. Sessions use `express-session`, behind an HttpOnly,
-`SameSite=Lax` cookie. Nothing else is kept in them: the user still types
-their password on every authorization.
+builds that URL. Sessions use `express-session` with `memorystore`, behind an
+HttpOnly, `SameSite=Lax` cookie that expires after `SIGN_IN_LIFETIME` seconds
+(ten minutes by default); the store drops expired sessions every minute.
+Nothing else is kept in them: the user still types their password on every
+authorization.
 
 ### What changed at the protocol level
 
@@ -175,14 +183,18 @@ their password on every authorization.
   specifies. An unknown client or an unregistered redirect URI is still
   answered on this server, with 401 `invalid_client` or
   `unauthorized_client`, and never redirected.
+- **`prompt=login`, `prompt=consent` and `max_age` are honoured**, since
+  every approval takes the password and the consent. `prompt=none` answers
+  `login_required`, because there is no sign-in to reuse.
 - **A request without `scope` gets `read`**
   ([RFC 6749 §3.3](https://www.rfc-editor.org/rfc/rfc6749#section-3.3)),
   instead of failing with a 503.
 - **A refresh that asks for more scope is refused without spending the
   refresh token.**
-- **A failed code exchange spends the code**, whatever the reason, so a code
-  presented by the wrong client, or with the wrong verifier, cannot be tried
-  again.
+- **A code exchange that authenticates its client and then fails spends the
+  code**, so a code presented by another client, with the wrong verifier or
+  with the wrong redirect URI cannot be tried again. A request whose client
+  fails to authenticate leaves the code as it was.
 - **Revocation** (`POST /oauth/revoke`,
   [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009)) and **introspection**
   (`POST /oauth/introspect`, [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662))
@@ -198,18 +210,26 @@ their password on every authorization.
 ### The cutover
 
 Everything step 0 holds is in memory, so stopping it ends every code and
-token, as any restart of step 0 does. There is nothing to migrate:
+token, as any restart of step 0 does. There is nothing to migrate, but PKCE
+cannot be switched on from one side alone. Step 0 ignores a `code_challenge`,
+but refuses a code exchange that carries a `code_verifier` with
+`invalid_grant`; step 1 refuses an exchange without one.
 
-1. Every client must send a PKCE challenge (S256) and `state` on
-   `/oauth/authorize`, and the matching `code_verifier` when it exchanges the
-   code. Do this before the cutover; step 0 ignores both.
-2. Stop step 0 and start step 1, with `ISSUER` set to the site's origin and
+1. Before the cutover, every client sends `state` (step 0 already requires
+   it) and an S256 `code_challenge` on `/oauth/authorize`, keeping the
+   verifier. It does not send the verifier yet.
+2. At the cutover, clients start sending `code_verifier` with the code. Either
+   deploy that change together with the switch, or have each client retry an
+   exchange refused with `invalid_grant` once without the verifier, and drop
+   the retry after the cutover.
+3. Stop step 0 and start step 1, with `ISSUER` set to the site's origin and
    `SESSION_SECRET` to a long random value.
-3. Users sign in again the next time a client asks them to, and each client
-   exchanges the new code. Client ids and secrets are unchanged.
+4. Users sign in again the next time a client asks them to. A sign-in in
+   progress at the switch fails at the code exchange, and the user starts
+   again. Client ids and secrets are unchanged.
 
-To roll back, stop step 1 and start step 0; the tokens step 1 issued are lost
-the same way.
+To roll back, stop step 1 and start step 0, and stop sending the verifier;
+the tokens step 1 issued are lost the same way.
 
 ### From the `@node-oauth/oauth2-server` model to `@udibo/oauth2`
 
@@ -247,7 +267,7 @@ changed on purpose:
 | Every authorization request and code exchange | Carries an S256 `code_challenge`, and the exchange its `code_verifier`. | PKCE is required. |
 | The form submission | Keeps the session cookie, posts the page's request id, and follows the 303 back to the authorize URL. | The decision is recorded in the session, not posted to the authorization endpoint with the request. |
 | Renders a form carrying the authorization request | The form carries only the request's id. | Same. |
-| Escapes every request value it echoes | Checks the scope, the one request value the page still echoes. An unknown client is refused before anything renders. | The client is checked before the page renders. |
+| Escapes every request value it echoes | Checks the scope. The page still shows the client id, but only one the server has found, read from the URL as the server reads it; an unknown client is refused before the page renders. | The client is checked before the page renders. |
 | Redirects to the client with a code and its state | Also checks the callback's `iss`. | RFC 9207 issuer identification. |
 | Issues no code when the user denies access | Redirects to the client with `error=access_denied` instead of answering 403. | RFC 6749 §4.1.2.1. |
 | Refuses a request without state; a scope outside read and write; a response type other than code | Redirect to the client with the error instead of answering 400. | Same. |
@@ -261,8 +281,10 @@ changed on purpose:
 | Refuses a refresh that asks for more scope, and spends the refresh token | The refresh token still works afterwards. | Refusal no longer spends it. |
 | Refuses a refresh token presented by another client | 401 `invalid_client` instead of 400 `invalid_grant`. | udibo/oauth2#179. |
 
-The tests added in step 1 cover the form's request id and session, PKCE,
-replay of codes and refresh tokens, revocation, introspection and metadata.
+The tests added in step 1 cover the form's request id and session, a query
+split to show one client and grant another, `prompt` and `max_age`, the
+sign-in lifetime, PKCE, replay of codes and refresh tokens, revocation,
+introspection (a public client included) and metadata.
 
 ### What step 1 still keeps
 
@@ -275,6 +297,8 @@ drops the `@node-oauth` packages, PKCE advisory included. What remains:
   until step 3.
 - **Everything lives in memory**, sessions included. A restart ends every
   sign-in and token, and the app cannot run as more than one process.
+  Pending sign-ins expire after `SIGN_IN_LIFETIME`, but nothing caps how
+  many a client can start within it.
 - **CORS allows any origin on every route**, as in step 0.
 - **`/protected` checks no scope**, as in step 0.
 - **The session cookie is not `Secure`**, so that it works on
@@ -298,13 +322,15 @@ Set these in the environment or a `.env` file:
 | `PORT` | `8080` | Where the server listens |
 | `ISSUER` | `http://localhost:<PORT>` | The server's origin, sent as `iss` and in the metadata |
 | `SESSION_SECRET` | a fixed development value | Signs the session cookie; set a long random value anywhere but your own machine |
+| `SIGN_IN_LIFETIME` | `600` | Seconds a sign-in may stay pending on the authorization page |
 
-The seed has two clients and two users:
+The seed has three clients and two users:
 
 | Client | Secret | Redirect URI |
 | --- | --- | --- |
 | `example-client` | `example-secret` | `http://localhost:3000/callback` |
 | `other-client` | `other-secret` | `http://localhost:3002/callback` |
+| `public-client` | none (public) | `http://localhost:3004/callback` |
 
 | User | Password |
 | --- | --- |
