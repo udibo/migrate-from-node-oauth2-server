@@ -310,6 +310,13 @@ function heldSessions(store) {
   return store.store.itemCount;
 }
 
+// True when a response kept the browser's session, or set none: a refused
+// callback may save the session that started it, but never starts a new one.
+function startedNoSession(response, cookie) {
+  const set = sessionCookie(response);
+  return set === undefined || sessionId(set) === sessionId(cookie);
+}
+
 function pendingReturnTo(session) {
   const states = Object.keys(session.authRequests);
   assert.equal(states.length, 1);
@@ -520,6 +527,99 @@ describe("sign-in", () => {
   });
 });
 
+// Answers the provider's userinfo requests with `answer`, passing every other
+// request through, for one test.
+function onUserinfo(t, answer) {
+  const realFetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.origin + url.pathname === metadata.userinfo_endpoint) {
+      return answer(init);
+    }
+    return realFetch(input, init);
+  });
+}
+
+describe("sign-in, continued", () => {
+  test("keeps the last ten sign-ins a browser starts, refusing the callback of an older one", async () => {
+    const first = await get("/login");
+    const cookie = sessionCookie(first);
+    const authorizations = [first.headers.get("location")];
+    for (let i = 0; i < 10; i += 1) {
+      const response = await get("/login", cookie);
+      assert.equal(response.status, 302);
+      authorizations.push(response.headers.get("location"));
+    }
+    const oldest = await atProvider(authorizations[0], provider.user);
+    const oldestSurviving = await atProvider(authorizations[1], provider.user);
+    assert.equal((await get("/callback" + oldest.search, cookie)).status, 400);
+    const response = await get("/callback" + oldestSurviving.search, cookie);
+    assert.equal(response.status, 302);
+    assert.equal(response.headers.get("location"), "/home");
+  });
+
+  test("does not redeem a callback that carries an error beside its code", async () => {
+    const login = await get("/login");
+    const cookie = sessionCookie(login);
+    const callback = await atProvider(login.headers.get("location"), provider.user);
+    const withError = new URL(callback.href);
+    withError.searchParams.set("error", "access_denied");
+    const response = await get("/callback" + withError.search, cookie);
+    assert.equal(response.status, 400);
+    assert.ok(startedNoSession(response, cookie));
+    assert.equal((await get("/home", cookie)).status, 302);
+  });
+
+  test("forgets a sign-in the provider answered with an error, so its state cannot be used again", async () => {
+    const login = await get("/login");
+    const cookie = sessionCookie(login);
+    const callback = await atProvider(login.headers.get("location"), provider.user);
+    const denied = new URLSearchParams({
+      error: "access_denied",
+      state: callback.searchParams.get("state"),
+      iss: callback.searchParams.get("iss"),
+    });
+    assert.equal((await get("/callback?" + denied, cookie)).status, 400);
+    assert.equal((await get("/callback" + callback.search, cookie)).status, 400);
+  });
+
+  test("refuses a sign-in whose userinfo names no subject", async (t) => {
+    const login = await get("/login");
+    const cookie = sessionCookie(login);
+    const callback = await atProvider(login.headers.get("location"), provider.user);
+    onUserinfo(t, async () => Response.json({ preferred_username: "alice" }));
+    const response = await get("/callback" + callback.search, cookie);
+    assert.equal(response.status, 400);
+    assert.ok(startedNoSession(response, cookie));
+    assert.equal((await get("/home", cookie)).status, 302);
+  });
+
+  test("gives up on a userinfo endpoint that does not answer, with the fixed error", async (t) => {
+    const logged = t.mock.method(console, "error", () => {});
+    const login = await get("/login");
+    const cookie = sessionCookie(login);
+    const callback = await atProvider(login.headers.get("location"), provider.user);
+    let timesOut = false;
+    onUserinfo(t, (init) => new Promise((resolve, reject) => {
+      if (!init || !init.signal) {
+        reject(new Error("a request with no timeout would wait here forever"));
+        return;
+      }
+      init.signal.addEventListener("abort", () => {
+        timesOut = true;
+        reject(init.signal.reason);
+      });
+    }));
+    const started = Date.now();
+    const response = await get("/callback" + callback.search, cookie);
+    assert.ok(timesOut, "the userinfo request carries no timeout");
+    assert.equal(response.status, 500);
+    assert.equal(await response.text(), "Something went wrong.");
+    assert.ok(Date.now() - started < 15000);
+    assert.equal(logged.mock.callCount(), 1);
+  });
+});
+
 describe("sessions", () => {
   test("drops the sessions of sign-ins that were started and never finished once their lifetime passes", async () => {
     const remaining = await withApp({ SESSION_TTL_SECONDS: String(SHORT_SESSION_TTL_SECONDS) }, async (instance, app) => {
@@ -562,8 +662,12 @@ describe("sessions", () => {
     });
   });
 
-  test("refuses to start without a session secret", async () => {
+  test("refuses to start without a session secret, or with the example's", async () => {
     await assert.rejects(withApp({ SESSION_SECRET: "" }, () => {}), /Set SESSION_SECRET/);
+    await assert.rejects(
+      withApp({ SESSION_SECRET: "replace-with-a-long-random-value" }, () => {}),
+      /not the one in \.env\.example/
+    );
   });
 
   test("answers an unexpected error with a fixed message, without its details", async (t) => {
@@ -603,7 +707,7 @@ describe("protected resource", () => {
     assert.equal((await json(await getProtected("Bearer " + tokens.access_token))).body.accessedBy, provider.otherUser.id);
   });
 
-  test("serves a step-1 client, registered at the provider with its old redirect URI, the token it gets there", async (t) => {
+  test("serves a step-1 client, registered at the provider with its old redirect URI, the access token it gets there and not its refresh token", async (t) => {
     if (!provider.stepOneClient) {
       t.skip("the provider in use registers no step-1 client");
       return;
@@ -635,6 +739,10 @@ describe("protected resource", () => {
       status: 200,
       body: { message: "Protected resource accessed", accessedBy: provider.user.id },
     });
+    assert.ok(tokens.refresh_token);
+    const refreshAsAccess = await getProtected("Bearer " + tokens.refresh_token);
+    assert.equal(refreshAsAccess.status, 401);
+    assert.match(refreshAsAccess.headers.get("www-authenticate"), /^Bearer\b/);
   });
 
   test("refuses the protected resource without a token", async () => {
