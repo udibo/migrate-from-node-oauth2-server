@@ -14,8 +14,8 @@ that step changes.
 | --- | --- |
 | `step-0-upstream` | The upstream example, fixed only as far as it needs to run |
 | `step-1-udibo-package` | `@udibo/oauth2` as its own authorization and resource server |
-| `step-2-udibo-idp` | Sign-in through an identity provider: the package's local one in development and CI, Udibo's hosted identity service in production _(not yet tagged)_ |
-| `step-3-user-import` | Users imported into Udibo, clients re-registered _(not yet published)_ |
+| `step-2-udibo-idp` | Sign-in through an identity provider: the package's local one in development and CI, Udibo's hosted identity service in production |
+| `step-3-user-import` | Users imported into Udibo, clients re-registered _(not yet tagged)_ |
 
 ## Step 0: the upstream example
 
@@ -610,6 +610,292 @@ New at step 2:
   step 3 imports them.
 - **`/protected` checks no scope**, as in every step before.
 
+## Step 3: import the users and move the clients
+
+Step 3 moves what the step-1 server still holds. Its users go to Udibo with
+their passwords, as bcrypt hashes. Its clients get new registrations at Udibo,
+because Udibo does not import existing client ids or secrets. The app's code
+does not change: step 2 already signs users in through Udibo. The step adds
+one command, which exports the users.
+
+Everything step 1 knew about users came from `seed.js`: its store was in
+memory and loaded the seed at start. So `seed.js` is the users table here,
+with every password in plain text, and the step-1 server's memory holds a
+copy while it runs. If your step-1 server loaded its users from somewhere
+else, export from there; `--from` below takes any module that exports
+`{ users: [{ username, password }] }`.
+
+The order matters, and each part below follows it:
+
+1. [Export](#export-the-users) the users to a file.
+2. [Import](#import-the-file) the file into your Udibo tenant.
+3. [Verify](#verify-the-import) that imported users sign in.
+4. [Move the clients](#move-the-clients) to their new registrations.
+5. [Retire](#retire-the-local-passwords) the step-1 server and `seed.js`
+   once nothing signs users in from them.
+
+### Before you export
+
+- **Usernames must be unique.** Nothing in step 1 enforces it. Udibo
+  usernames are unique per tenant, so the import cannot bring in two users
+  with the same username. The import also trims leading and trailing spaces,
+  so `alice` and `alice ` collide too. If you leave one in, the import keeps
+  the first record with that username and skips the rest as duplicates.
+- **Usernames must be ones a user can sign in with.** Step 1's users have no
+  email addresses, so each user signs in at Udibo with their username alone.
+  The import refuses a record whose username holds an `@`, looks like a phone
+  number (seven or more digits, with nothing but `+`, spaces, `-`, `.` and
+  brackets around them), or is longer than 50 characters. Udibo's sign-in
+  page would read such a username as an email address or a phone number, or
+  could not hold it. Give those users a new username first.
+
+  This lists every username the import would refuse or collapse:
+
+  ```sh
+  node -e '
+  const { users } = require("./seed");
+  const seen = new Map();
+  for (const { username } of users) {
+    const key = username.trim();
+    const digits = username.replace(/[^0-9]/g, "").length;
+    if (username.includes("@") || username.length > 50 ||
+        (/^\+?[0-9\s().-]+$/.test(username) && digits >= 7)) console.log("refused:", username);
+    if (seen.has(key)) console.log("duplicate:", username);
+    seen.set(key, true);
+  }'
+  ```
+
+- **The users must stop changing.** Step 1 has no sign-up and no password
+  change, so its users change only when you edit `seed.js`. If your app lets
+  users sign up or change their password, stop that before the export, or
+  plan a second export for the users who changed.
+
+### Export the users
+
+```sh
+npm run export:users -- /secure/path/users.ndjson
+```
+
+The command reads `seed.js` (or the module `--from=<path>` names) and writes
+one [NDJSON](https://github.com/ndjson/ndjson-spec) record per user, and
+prints only a count:
+
+```json
+{"username":"alice","legacyCredential":"$2b$12$…"}
+```
+
+| Field | What it holds |
+| --- | --- |
+| `username` | The user's `username`, unchanged. The user signs in with it at Udibo. |
+| `legacyCredential` | A bcrypt hash of the user's password, made by the export. |
+
+Step 1 holds passwords in plain text, so the export hashes each one with
+bcrypt ([`bcryptjs`](https://github.com/dcodeIO/bcrypt.js), which is pure
+JavaScript and needs no build step). The cost is 12 by default, the highest
+Udibo's import accepts; `--cost=10` or `--cost=11` takes less. In our runs,
+cost 12 took about 0.3 seconds per user and cost 10 about 0.1 seconds, so for
+many users, expect the export to take a while at the default. bcrypt reads only the first
+72 bytes of a password; a longer password still verifies, on those 72 bytes.
+
+The export carries no `id`. Udibo gives each imported user an id of its own,
+which is the `sub` of their tokens. If your data refers to users by the old
+`id` (`user-alice` here), map it by username.
+
+### The file is a credential
+
+The file holds no password, but it holds a hash of every one, and anyone with
+the file can try guesses against those hashes offline; weak passwords fall
+first. The export:
+
+- writes the records to `<file>.partial`, created with mode `0600` and
+  readable by its owner only, and moves it to `<file>` only once every user
+  is written;
+- refuses a path that already exists, rather than overwriting it or taking
+  on its permissions;
+- never writes the records to the terminal, and removes the partial file if
+  the export fails or is interrupted with Ctrl-C (`SIGINT`) or `SIGTERM`. A
+  `SIGKILL`, or the machine stopping, can still leave `<file>.partial`
+  behind: delete it before you run the export again.
+
+Write it outside the repository and anything that syncs or backs up
+automatically, and send it only through the channel Udibo gives you for the
+import, not by email or chat. Once the import is verified, delete the file and
+every copy made on the way. The repository's `.gitignore` ignores `*.ndjson`
+and `*.ndjson.partial`, in case one is written inside it.
+
+### Import the file
+
+Today, Udibo runs the import for you: you send the file, Udibo imports it
+into your tenant and returns the import report: the number of users
+imported, the number skipped because their username was already taken, and
+each record it refused, with the reason. Each imported user keeps their
+`legacyCredential` until their first sign-in.
+
+Importing the same file again imports no one: every user is skipped as a
+duplicate, and a user who has already signed in keeps their upgraded
+password.
+
+What a user experiences:
+
+- They sign in at your tenant's sign-in page with the **same username and
+  password** they used before. The page asks for an email or username; they
+  enter their username. There is no password-reset email and no new
+  password to choose.
+- That first sign-in checks the password against the imported bcrypt hash,
+  then upgrades the stored credential to Udibo's own password hashing. From
+  then on, the imported hash is no longer used.
+- Step 1's users have no email addresses, so the import carries none. A user
+  who forgets their password has nowhere to receive a reset until an email
+  address is added to their account. The sign-in page still offers
+  "Forgot password?" and a sign-in code by email; neither can reach a user
+  without an email address.
+
+### Verify the import
+
+- The import report's imported count matches the number of lines in the
+  file (`wc -l users.ndjson`), and it lists no errors you have not explained.
+- Imported users sign in with their existing passwords. Try it with a
+  synthetic user in a test tenant before your production tenant.
+
+Then delete the file.
+
+#### Verified against Udibo
+
+This run used a **local Udibo development server**, not Udibo's hosted
+service, on 2026-11-06. It ran Udibo's import tool directly instead of
+sending the file, so it shows what the import does, not the hand-off.
+
+- **Versions:** Udibo at commit `930650943`; this app at step 3 with
+  `@udibo/oauth2` 0.46.0; Node.js 26.12.1.
+- **Tenant:** a new tenant with this app registered as a confidential
+  Development application with the authorization code grant, JWT access
+  tokens for the audience `http://127.0.0.1:8080` and the callback
+  `http://127.0.0.1:8080/callback`, plus the two machine clients the
+  behaviour tests use.
+- **Export:** `npm run export:users` wrote the two seed users, `alice` and
+  `bob`, at bcrypt cost 12, to a file with mode `0600`.
+- **Import:** `Imported 2 (0 identity link(s)), skipped 0 duplicate(s), 0
+  error(s).` Both users held their bcrypt hash and no Udibo password.
+- **Sign-in:** `alice` signed in through this app's `/login` at the tenant's
+  sign-in page with `alice-password`, with no reset and no other prompt.
+  `/home` showed "Signed in as alice", and `/protected` accepted an access
+  token issued for this app's audience, naming her new id. After that first
+  sign-in her bcrypt hash was gone and a Udibo password hash was stored in
+  its place. Her second sign-in worked, and a wrong password was refused at
+  the sign-in page.
+- **Import again:** `Imported 0 (0 identity link(s)), skipped 2
+  duplicate(s), 0 error(s).` `alice` kept her upgraded password.
+- **`bob`** signed in for the first time afterwards, his hash upgraded the
+  same way.
+- **Refused usernames:** a separate synthetic file showed records without an
+  email refused for the usernames `carol@example.test`, `5555550123`,
+  `+1 555 555 0123`, `(555) 555-0123` and a 51-character name, and a second
+  record for `alice` skipped as a duplicate.
+- **Behaviour tests:** `npm test` against this tenant: 27 passed, and three
+  were skipped: the two that need a second test user or a step-1 client the
+  tenant does not register, and the access-token expiry test, because the
+  tenant's access tokens live an hour.
+
+### Move the clients
+
+Udibo does not import client ids or secrets, so every client of the step-1
+server gets a new registration, with a new id and secret. What each client
+changes is in [What step 1's clients see](#what-step-1s-clients-see): its
+endpoints, from the provider's discovery document; its id and secret; and the
+issuer its `iss` check expects. Its requests stay as they were.
+
+1. **Register each client at Udibo.** Give each the grants it uses at step 1,
+   the authorization code grant and refresh tokens, with its redirect URIs
+   registered exactly. Choose JWT access tokens with your API's audience, as
+   in [Point it at a Udibo tenant](#point-it-at-a-udibo-tenant), and
+   third-party unless you build the client yourself.
+2. **Move the clients together, when you stop the step-1 server.** Give each
+   client its new issuer, id and secret, and deploy them with the switch.
+   Their users sign in again, at Udibo.
+
+Why together, where the `oauth2-server` 3.x example moves its clients one at a
+time: there, the step-1 server keeps its tokens in PostgreSQL, so an API can
+read them beside Udibo's for the transition. Here, step 1 keeps every token
+in the memory of its own process, and nothing else can read them:
+
+- **No other process can check a step-1 token.** A second token reader for
+  the API would need the step-1 server's store, which exists only inside that
+  process. Its introspection endpoint is no substitute: it answers a
+  confidential client only about the client's own tokens, so an API cannot
+  ask about tokens issued to other clients without changing that policy.
+- **A transition window would mean running both servers side by side**: the
+  step-1 server, deployed as it was at the `step-1-udibo-package` tag, still
+  serving `/protected` to the clients that have not moved, and the step-2 app
+  serving the ones that have. That works only if the step-1 server keeps
+  running, signing users in from `seed.js` with their plain-text passwords,
+  for as long as the window lasts.
+- **Nothing outlives the switch anyway.** Every code and token step 1 issued
+  ends when it stops, as at any restart, so a client that has not moved by
+  then has its users sign in again either way.
+
+An installed client, such as a mobile or desktop app, has moved only when its
+users have updated; older copies keep calling the step-1 server, so a
+side-by-side window lasts until they have. During one:
+
+- **The same person has two ids.** A step-1 token names the user by the old
+  id from `seed.js` (`user-alice`); a Udibo token names them by their new
+  `sub`. Map them by username wherever your API stores data per user.
+- **Scopes differ.** Step 1 grants `read` and `write` and gives a request
+  with no scope `read`; Udibo grants the scopes you configure. An API that
+  checks scopes must accept each server's.
+
+### Retire the local passwords
+
+Once the import is verified and the last client that signs users in has
+moved, stop the step-1 server and delete `seed.js` from wherever it ran:
+
+- **Stopping the server** drops the copy of every password it held in
+  memory, and every token it issued.
+- **Deleting `seed.js`** removes the plain text from that machine's files.
+  This repository keeps `seed.js` because `npm run export:users` reads it;
+  your deployment has no reason to.
+
+Why this order:
+
+- **Not before the import is verified.** `seed.js` is the only source of the
+  export. If the import has to be redone, you export again.
+- **Not while the step-1 server signs users in.** It loaded every password at
+  start and checks sign-ins against them.
+- **Then promptly.** Every day it stays, it holds every password in plain
+  text.
+
+Plain text can still survive outside it:
+
+- **Version control.** If `seed.js` was ever committed, every password is in
+  the repository's history and in every clone. Deleting the file does not
+  remove it from history; treat those passwords as known to anyone who can
+  read the repository. Here they are synthetic.
+- **Backups, images and copies** of the step-1 deployment taken while
+  `seed.js` was on it. Destroy them as they leave your retention window.
+- **The storage under the deleted file.** Deleting it does not wipe the disk
+  blocks under it.
+
+### What the tests cover
+
+The behaviour tests do not change at step 3: the app's protocol is the same.
+New at step 3:
+
+- Every seeded user is exported, and each hash verifies against that user's
+  password and not against a different one.
+- No plain-text password reaches the file, the terminal or the error output.
+- The users of the module `--from` names are exported instead of the seed's.
+- The file is created with mode `0600`, an existing file is left as it was,
+  a failed export and one interrupted with Ctrl-C leave no file behind, and a
+  bcrypt cost outside 10 to 12 is refused.
+- The export needs an output path, and writes nothing to stdout without one.
+
+### What step 3 still keeps
+
+`npm audit` reports no advisories at step 3 (checked 2026-11-06). Step 2's
+caveats about in-memory sessions and `/protected` checking no scope still
+apply. `seed.js` still holds the synthetic users' plain-text passwords, for
+the export; a deployment deletes its copy as above.
+
 ## Test
 
 ```sh
@@ -620,6 +906,8 @@ The behaviour tests (`node:test`, `test/`) start the app on a port the system
 picks. Without `AUTH_ISSUER` set, they also start the local identity provider
 from `idp.json` on a free port and stop it when they finish, so they need no
 database or network service.
+The export tests (`test/export-users.test.js`) run the step-3 export against
+`seed.js` and synthetic users in a temporary directory.
 
 ### Test against a Udibo tenant
 
@@ -669,6 +957,7 @@ missing and passes without running the tests.
 | `step-0-upstream` | 22, 24 and 26 (local) | 2026-11-05 |
 | `step-1-udibo-package` | 22, 24 and 26 (local) | 2026-11-05 |
 | `step-2-udibo-idp` | 22, 24 and 26 (local), against the local identity provider | 2026-11-06 |
+| `step-3-user-import` | 22, 24 and 26 (local), against the local identity provider; 26 against a local Udibo development server | 2026-11-06 |
 
 ## The upstream example's README
 
