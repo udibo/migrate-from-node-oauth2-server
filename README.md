@@ -708,6 +708,7 @@ Udibo's import accepts; `--cost=10` or `--cost=11` takes less. In our runs,
 cost 12 took about 0.3 seconds per user and cost 10 about 0.1 seconds, so for
 many users, expect the export to take a while at the default. bcrypt reads only the first
 72 bytes of a password; a longer password still verifies, on those 72 bytes.
+The export says how many passwords that applies to, without naming them.
 
 The export carries no `id`. Udibo gives each imported user an id of its own,
 which is the `sub` of their tokens. If your data refers to users by the old
@@ -723,11 +724,14 @@ first. The export:
   readable by its owner only, and moves it to `<file>` only once every user
   is written;
 - refuses a path that already exists, rather than overwriting it or taking
-  on its permissions;
+  on its permissions, and refuses an existing `<file>.partial`, or a link
+  there, too. If `<file>` appears while the export runs, it is left as it
+  was and the export fails;
 - never writes the records to the terminal, and removes the partial file if
-  the export fails or is interrupted with Ctrl-C (`SIGINT`) or `SIGTERM`. A
-  `SIGKILL`, or the machine stopping, can still leave `<file>.partial`
-  behind: delete it before you run the export again.
+  the export fails or is interrupted with Ctrl-C (`SIGINT`), `SIGTERM`, or
+  `SIGHUP` (the terminal closing). A `SIGKILL`, or the machine stopping, can
+  still leave `<file>.partial` behind: delete it before you run the export
+  again.
 
 Write it outside the repository and anything that syncs or backs up
 automatically, and send it only through the channel Udibo gives you for the
@@ -803,8 +807,9 @@ sending the file, so it shows what the import does, not the hand-off.
   email refused for the usernames `carol@example.test`, `5555550123`,
   `+1 555 555 0123`, `(555) 555-0123` and a 51-character name, and a second
   record for `alice` skipped as a duplicate.
-- **Behaviour tests:** `npm test` against this tenant: 27 passed, and three
-  were skipped: the two that need a second test user or a step-1 client the
+- **Behaviour tests:** the behaviour file alone against this tenant
+  (`node --env-file=<the tenant's settings> --test test/behavior.test.js`):
+  27 passed, and three were skipped: the two that need a second test user or a step-1 client the
   tenant does not register, and the access-token expiry test, because the
   tenant's access tokens live an hour.
 
@@ -838,7 +843,8 @@ in the memory of its own process, and nothing else can read them:
 - **A transition window would mean running both servers side by side**: the
   step-1 server, deployed as it was at the `step-1-udibo-package` tag, still
   serving `/protected` to the clients that have not moved, and the step-2 app
-  serving the ones that have. That works only if the step-1 server keeps
+  serving the ones that have. Both serve `/protected`, so they need two
+  origins, and each client calls the one whose server issued its token. That works only if the step-1 server keeps
   running, signing users in from `seed.js` with their plain-text passwords,
   for as long as the window lasts.
 - **Nothing outlives the switch anyway.** Every code and token step 1 issued
@@ -896,9 +902,14 @@ New at step 3:
   password and not against a different one.
 - No plain-text password reaches the file, the terminal or the error output.
 - The users of the module `--from` names are exported instead of the seed's.
-- The file is created with mode `0600`, an existing file is left as it was,
-  a failed export and one interrupted with Ctrl-C leave no file behind, and a
-  bcrypt cost outside 10 to 12 is refused.
+- The file is created with mode `0600`. An existing file, an existing
+  `.partial` file or a link there, and a file that appears while the export
+  runs are all left as they were, and an existing file is refused before any
+  user is read.
+- A failed export, and one interrupted with `SIGINT`, `SIGTERM` or `SIGHUP`,
+  stops promptly and leaves no file behind; a failure prints no password.
+- A bcrypt cost outside 10 to 12 is refused, and the count of passwords
+  longer than 72 bytes is printed without the passwords.
 - The export needs an output path, and writes nothing to stdout without one.
 
 ### What step 3 still keeps
