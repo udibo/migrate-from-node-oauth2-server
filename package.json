@@ -4,15 +4,12 @@
   "description": "OAuth2 Authorization Code Grant Provider Example",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js",
-    "test": "node --test \"test/*.test.js\"",
-    "test:contract": "vitest run"
+    "start": "node --env-file-if-exists=.env index.js",
+    "test": "node --test --test-concurrency=1 \"test/*.test.js\""
   },
   "dependencies": {
     "@udibo/oauth2": "0.46.0",
-    "body-parser": "1.20.9",
     "cors": "2.8.6",
-    "dotenv": "16.6.1",
     "ejs": "5.0.2",
     "express": "4.22.3",
     "express-session": "1.19.0",
@@ -20,8 +17,5 @@
   },
   "engines": {
     "node": ">=22.12"
-  },
-  "devDependencies": {
-    "vitest": "5.0.5"
   }
 }
