@@ -428,7 +428,7 @@ and token lifetimes are gone: the provider sets them.
 | `AUTH_AUDIENCE` | The audience the provider puts on access tokens for this API. `/protected` refuses a token for any other. |
 | `AUTH_SCOPE` | Optional. The scope the app signs in with; `openid profile` by default. |
 | `AUTH_POST_LOGOUT_REDIRECT_URI` | Optional. Where the provider sends the browser after sign-out, when it supports that. It must be registered for the client. |
-| `SESSION_SECRET` | Required; the app will not start without it. Signs the session cookie. Long and random, and different in every environment. |
+| `SESSION_SECRET` | Required; the app will not start without it, or with the placeholder in `.env.example`. Signs the session cookie. Long and random, and different in every environment. |
 | `SESSION_TTL_SECONDS` | Optional. How long a signed-in session lasts; eight hours by default. See [Sessions](#sessions). |
 | `TRUST_PROXY` | Optional. Set it when a proxy in front of the app terminates TLS, to what Express's [`trust proxy`](https://expressjs.com/en/guide/behind-proxies.html) setting takes: `loopback`, a hop count such as `1`, or the proxy's addresses. |
 | `NODE_ENV` | Set it to `production` outside a local run. |
@@ -489,6 +489,13 @@ endpoints, so each of them moves to the provider:
   authorization request, and the scope it asked for before. The provider's
   tokens for these clients are JWTs for this API's audience, so `/protected`
   accepts them.
+- **Consent.** `idp.json` sets `"consent": "auto"`, so the local provider
+  grants a step-1 client what it asks for once the user signs in, with no
+  approval page; step 1 showed one. On a Udibo tenant, the application's
+  **Type** decides: a third-party application gets the consent screen, a
+  first-party one does not unless it sends `prompt=consent`
+  ([When people see the consent screen](https://www.udibo.com/docs/identity/applications#when-people-see-the-consent-screen)).
+  Register step 1's clients as third-party unless you build them yourself.
 - **The switch.** Step 1 kept every token in memory, so stopping it ends
   every code and token, as any restart of step 1 does. Clients switch their
   endpoints and credentials when step 1 stops, and users sign in again at the
@@ -568,6 +575,7 @@ The step-1 behaviours that still belong to the app keep their tests:
 | Serves the public resource to anyone | Unchanged. | |
 | Serves the protected resource for the user's access token, naming the user | The token is the provider's JWT, from a user's sign-in, and `accessedBy` is its subject. | The provider issues the tokens. |
 | Refuses the protected resource without a token, or with an unknown one | Unchanged, with `WWW-Authenticate: Bearer`. An ID token is refused too. | |
+| Refuses a refresh token used as an access token | The refresh token is the provider's, issued to a step-1 client registered there. | The provider issues the tokens. |
 | Allows any origin to call the API from a browser | Now `/protected` and `/public` only; a page answers no CORS headers. | The app now has pages that read a session cookie. |
 | Expires access tokens | Waits out the provider's access-token lifetime; skipped against a provider whose tokens live longer than a minute. | The provider sets the lifetime. |
 | Starts a new session when a user signs in | The new session starts at the callback, and the session that started the sign-in is no longer honoured. | The provider signs users in. |
@@ -596,7 +604,12 @@ New at step 2:
 - Sessions of sign-ins started and never finished are dropped once their
   lifetime passes, the session cookie is `Secure` when the app is served over
   `https`, and the app refuses to start without `SESSION_SECRET`.
-- An unexpected error is answered with a fixed message.
+- An unexpected error is answered with a fixed message, and so is a userinfo
+  endpoint that does not answer within five seconds. A userinfo answer
+  without a subject ends the sign-in without a session.
+- A browser keeps its last ten pending sign-ins; the callback of an older one
+  is refused. A callback carrying an `error` is never redeemed, even beside a
+  code, and its `state` cannot be used again.
 
 ### What step 2 still keeps
 
@@ -624,24 +637,43 @@ database or network service.
 
 ### Test against a Udibo tenant
 
-With `AUTH_ISSUER` set, the same tests run against that provider instead,
-such as a Udibo test tenant holding synthetic users only. They then read
-every value from the environment:
+With `AUTH_ISSUER` set, `npm test` runs against that provider instead. Use a
+tenant that holds synthetic users only. It needs:
 
-| Variable | What it is |
+- **the app's registration**, as in
+  [Point it at a Udibo tenant](#point-it-at-a-udibo-tenant), with one
+  difference: its callback URL is an `http` loopback URL, such as
+  `http://127.0.0.1:8080/callback`. The tests serve the app over plain HTTP
+  on `127.0.0.1`, and the app marks its session cookie `Secure` whenever the
+  callback is `https`, so with an `https` callback no session survives and the
+  sign-in tests fail. The tests never follow the callback URL themselves, so
+  it only has to be registered; nothing needs to listen there.
+- **a machine client** with the client-credentials grant and JWT access tokens
+  for the app's audience;
+- **a second machine client** whose JWT access tokens are for another audience;
+- **a synthetic user** who signs in with a username and password and has no
+  second factor. With a second factor the provider stops at its second-factor
+  page, and every test that signs in fails there.
+
+| Environment variable | Repository secret for the live-tenant workflow |
 | --- | --- |
-| `AUTH_ISSUER`, `AUTH_CLIENT_ID`, `AUTH_CLIENT_SECRET`, `AUTH_REDIRECT_URI`, `AUTH_AUDIENCE` | The app's registration, as in [Configuration](#configuration) |
-| `TEST_USERNAME`, `TEST_PASSWORD` | A synthetic test user |
-| `TEST_MACHINE_CLIENT_ID`, `TEST_MACHINE_CLIENT_SECRET` | A client-credentials client whose tokens carry the app's audience |
-| `TEST_OTHER_AUDIENCE_CLIENT_ID`, `TEST_OTHER_AUDIENCE_CLIENT_SECRET` | A client-credentials client whose tokens carry another audience |
+| `AUTH_ISSUER` | `UDIBO_ISSUER` |
+| `AUTH_CLIENT_ID` | `UDIBO_CLIENT_ID` |
+| `AUTH_CLIENT_SECRET` | `UDIBO_CLIENT_SECRET` |
+| `AUTH_REDIRECT_URI` | `UDIBO_REDIRECT_URI` |
+| `AUTH_AUDIENCE` | `UDIBO_AUDIENCE` |
+| `TEST_USERNAME` | `UDIBO_TEST_USERNAME` |
+| `TEST_PASSWORD` | `UDIBO_TEST_PASSWORD` |
+| `TEST_MACHINE_CLIENT_ID` | `UDIBO_MACHINE_CLIENT_ID` |
+| `TEST_MACHINE_CLIENT_SECRET` | `UDIBO_MACHINE_CLIENT_SECRET` |
+| `TEST_OTHER_AUDIENCE_CLIENT_ID` | `UDIBO_OTHER_AUDIENCE_CLIENT_ID` |
+| `TEST_OTHER_AUDIENCE_CLIENT_SECRET` | `UDIBO_OTHER_AUDIENCE_CLIENT_SECRET` |
 
 The tests that need a second user or a step-1 client skip there, and so does
 the expiry test when the tenant's access tokens live longer than a minute.
-
-The [Live tenant](.github/workflows/live-tenant.yml) workflow runs them weekly
-and on demand, reading those values from repository secrets named `UDIBO_*`
-(`UDIBO_ISSUER`, `UDIBO_TEST_USERNAME` and so on). Until the secrets are set,
-it reports that it skipped and passes.
+The [live-tenant workflow](.github/workflows/live-tenant.yml) runs on demand
+and every Monday. Until every secret above is set, it reports which are
+missing and passes without running the tests.
 
 ## Tested with
 

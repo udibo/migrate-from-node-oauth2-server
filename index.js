@@ -12,11 +12,21 @@ const MAX_PENDING_SIGN_INS = 10;
 const PENDING_SIGN_IN_SECONDS = 10 * 60;
 const DEFAULT_SESSION_TTL_SECONDS = 8 * 60 * 60;
 const STORE_CHECK_PERIOD_SECONDS = 60;
+const USERINFO_TIMEOUT_MS = 5000;
+const EXAMPLE_SESSION_SECRET = "replace-with-a-long-random-value";
 
 function required(name) {
   const value = process.env[name];
   if (!value) {
     throw new Error(`Set ${name} (see .env.example)`);
+  }
+  return value;
+}
+
+function sessionSecret() {
+  const value = required("SESSION_SECRET");
+  if (value === EXAMPLE_SESSION_SECRET) {
+    throw new Error("Set SESSION_SECRET to a long random value, not the one in .env.example");
   }
   return value;
 }
@@ -134,6 +144,8 @@ const resource = new ExpressResourceServer({
   realm: "migrate-from-node-oauth2-server",
 });
 
+class NoSubject extends Error {}
+
 async function userInfo(accessToken) {
   const metadata = await client.discover();
   if (!metadata.userinfo_endpoint) {
@@ -141,11 +153,16 @@ async function userInfo(accessToken) {
   }
   const response = await fetch(metadata.userinfo_endpoint, {
     headers: { authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(USERINFO_TIMEOUT_MS),
   });
   if (!response.ok) {
     throw new Error(`userinfo answered ${response.status}`);
   }
-  return response.json();
+  const claims = await response.json();
+  if (typeof claims.sub !== "string" || !claims.sub) {
+    throw new NoSubject("userinfo named no subject");
+  }
+  return claims;
 }
 
 function signInFailed(res) {
@@ -165,7 +182,7 @@ const sessionStore = new MemoryStore({
 app.locals.sessionStore = sessionStore;
 
 app.use(session({
-  secret: required("SESSION_SECRET"),
+  secret: sessionSecret(),
   store: sessionStore,
   resave: false,
   saveUninitialized: false,
@@ -207,7 +224,7 @@ async function completeSignIn(req) {
     });
     return { result, claims: await userInfo(result.tokens.accessToken) };
   } catch (error) {
-    if (oauthClient.isOAuth2Error(error)) {
+    if (oauthClient.isOAuth2Error(error) || error instanceof NoSubject) {
       return undefined;
     }
     throw error;
