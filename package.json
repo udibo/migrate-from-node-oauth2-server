@@ -5,17 +5,22 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "test": "node --test"
+    "test": "node --test \"test/*.test.js\"",
+    "test:contract": "vitest run"
   },
   "dependencies": {
-    "@node-oauth/express-oauth-server": "^4.1.3",
-    "body-parser": "^1.20.2",
-    "cors": "^2.8.5",
-    "dotenv": "^16.0.3",
-    "ejs": "^3.1.9",
-    "express": "^4.18.2"
+    "@udibo/oauth2": "0.46.0",
+    "body-parser": "1.20.9",
+    "cors": "2.8.6",
+    "dotenv": "16.6.1",
+    "ejs": "5.0.2",
+    "express": "4.22.3",
+    "express-session": "1.19.0"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.12"
+  },
+  "devDependencies": {
+    "vitest": "5.0.5"
   }
 }

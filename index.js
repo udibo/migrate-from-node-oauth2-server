@@ -1,36 +1,66 @@
 require("dotenv").config();
+const crypto = require("crypto");
+const path = require("path");
 const bodyParser = require("body-parser");
 const cors = require("cors");
+const ejs = require("ejs");
 const express = require("express");
-const OAuthServer = require("@node-oauth/express-oauth-server");
-const createModel = require("./model");
+const session = require("express-session");
+const { ExpressAuthorizationServer } = require("@udibo/oauth2/express/authorization-server");
+const { ExpressResourceServer } = require("@udibo/oauth2/express/resource-server");
+const grants = require("@udibo/oauth2/server/authorization");
+const {
+  AuthorizationCodeService,
+  ClientService,
+  TokenService,
+  UserService,
+} = require("./model");
 const DB = require("./db");
 const seed = require("./seed");
 
 const db = new DB();
 const app = express();
-const oauth = new OAuthServer({
-  model: createModel(db),
-  ...lifetimesFromEnvironment(),
-});
 
-function lifetimesFromEnvironment() {
-  const lifetimes = {};
-  const variables = {
-    ACCESS_TOKEN_LIFETIME: "accessTokenLifetime",
-    REFRESH_TOKEN_LIFETIME: "refreshTokenLifetime",
-    AUTHORIZATION_CODE_LIFETIME: "authorizationCodeLifetime",
-  };
-  for (const [variable, option] of Object.entries(variables)) {
-    if (process.env[variable]) {
-      lifetimes[option] = Number(process.env[variable]);
-    }
-  }
-  return lifetimes;
+function lifetime(variable, fallback) {
+  const seconds = Number(process.env[variable]);
+  return seconds > 0 ? seconds : fallback;
 }
 
-app.set("view engine", "ejs");
-app.set("views", "./views");
+const issuer = process.env.ISSUER || `http://localhost:${process.env.PORT || 8080}`;
+const clientService = new ClientService(db);
+const userService = new UserService(db);
+const tokenService = new TokenService(db, {
+  accessTokenLifetime: lifetime("ACCESS_TOKEN_LIFETIME", 60 * 60),
+  refreshTokenLifetime: lifetime("REFRESH_TOKEN_LIFETIME", 60 * 60 * 24 * 14),
+});
+const authorizationCodeService = new AuthorizationCodeService(db, {
+  lifetime: lifetime("AUTHORIZATION_CODE_LIFETIME", 5 * 60),
+});
+
+function grantServices() {
+  return { clientService, tokenService, authorizationCodeService };
+}
+
+const oauth = new ExpressAuthorizationServer({
+  resolve: () => ({
+    services: { clientService, tokenService },
+    issuer,
+    authorizationEndpoint: issuer + "/oauth/authorize",
+    tokenEndpoint: issuer + "/oauth/token",
+    revocationEndpoint: issuer + "/oauth/revoke",
+    introspectionEndpoint: issuer + "/oauth/introspect",
+  }),
+  canIntrospectToken: (client, token) =>
+    client.confidential === true && client.id === token.client.id,
+  grants: {
+    authorization_code: new grants.AuthorizationCodeGrant({ resolve: grantServices }),
+    refresh_token: new grants.RefreshTokenGrant({ resolve: grantServices }),
+  },
+});
+
+const resource = new ExpressResourceServer({
+  resolve: () => ({ services: { tokenService } }),
+});
 
 for (const client of seed.clients) {
   db.saveClient(client);
@@ -40,56 +70,83 @@ for (const user of seed.users) {
   db.saveUser(user);
 }
 
-app.use(bodyParser.json());
-app.use(bodyParser.urlencoded({ extended: false }));
-
 app.use(cors());
 
-app.get("/oauth/authorize", function (req, res) {
-  res.render("authorize", {
+app.use(session({
+  secret: process.env.SESSION_SECRET || "development-only-secret",
+  resave: false,
+  saveUninitialized: false,
+  cookie: { httpOnly: true, sameSite: "lax" },
+}));
+
+function renderAuthorizePage(req) {
+  const request = { id: crypto.randomUUID(), returnTo: req.originalUrl };
+  req.session.authorization = request;
+  return ejs.renderFile(path.join(__dirname, "views", "authorize.ejs"), {
     client: { id: req.query.client_id },
-    redirectUri: req.query.redirect_uri,
-    responseType: req.query.response_type,
-    scope: req.query.scope,
-    state: req.query.state,
-  });
-});
+    requestedScope: req.query.scope || "read",
+    consent: request.id,
+  }).then((html) => new Response(html, {
+    status: 200,
+    headers: { "content-type": "text/html; charset=utf-8" },
+  }));
+}
+
+async function authenticateUser(req) {
+  const decided = req.session.authorization;
+  if (decided && decided.decision && decided.returnTo === req.originalUrl) {
+    delete req.session.authorization;
+    if (decided.decision !== "allow") {
+      return null;
+    }
+    const user = await userService.get(decided.userId);
+    return user ? { user } : null;
+  }
+  return renderAuthorizePage(req);
+}
 
 app.post(
   "/oauth/authorize",
+  bodyParser.urlencoded({ extended: false }),
   function (req, res, next) {
+    const pending = req.session.authorization;
+    if (!pending || pending.decision || pending.id !== req.body.consent) {
+      return res.status(400).json({ error: "This authorization request has expired" });
+    }
+
     if (req.body.allow !== "true") {
-      const error = new Error("Access denied");
-      error.status = 403;
-      return next(error);
+      pending.decision = "deny";
+      return res.redirect(303, pending.returnTo);
     }
 
-    const user = db.findUser(req.body.username, req.body.password);
-    if (!user) {
-      const error = new Error("Invalid credentials");
-      error.status = 401;
-      return next(error);
-    }
+    userService.getAuthenticated(req.body.username, req.body.password).then((user) => {
+      if (!user) {
+        return res.status(401).json({ error: "Invalid credentials" });
+      }
 
-    req.body.user = user;
-    next();
-  },
-  oauth.authorize({
-    authenticateHandler: {
-      handle: function (req) {
-        return req.body.user;
-      },
-    },
-  })
+      req.session.regenerate((error) => {
+        if (error) {
+          return next(error);
+        }
+        req.session.authorization = { ...pending, decision: "allow", userId: user.id };
+        res.redirect(303, pending.returnTo);
+      });
+    }, next);
+  }
 );
 
-app.post("/oauth/token", oauth.token());
+app.use("/oauth", oauth.routes({ authenticateUser }));
 
-app.get("/protected", oauth.authenticate(), function (req, res) {
-  const token = res.locals.oauth.token;
+app.get("/.well-known/oauth-authorization-server", oauth.metadataHandler());
+
+app.use(bodyParser.json());
+app.use(bodyParser.urlencoded({ extended: false }));
+
+app.get("/protected", resource.protect(), function (req, res) {
+  const { user } = resource.getContext(res);
   res.json({
     message: "Protected resource accessed",
-    accessedBy: token && token.user ? token.user.id : "unknown",
+    accessedBy: user ? user.id : "unknown",
   });
 });
 
@@ -99,7 +156,7 @@ app.get("/public", function (req, res) {
 
 app.use(function (err, req, res, next) {
   res.status(err.status || 500);
-  res.json({ error: err.message });
+  res.json({ error: err.status ? err.message : "Internal server error" });
 });
 
 if (require.main === module) {
