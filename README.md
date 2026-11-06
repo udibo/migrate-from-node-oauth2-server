@@ -14,7 +14,7 @@ that step changes.
 | --- | --- |
 | `step-0-upstream` | The upstream example, fixed only as far as it needs to run |
 | `step-1-udibo-package` | `@udibo/oauth2` as its own authorization and resource server |
-| `step-2-udibo-idp` | Udibo's hosted identity service _(not yet published)_ |
+| `step-2-udibo-idp` | Sign-in through an identity provider: the package's local one in development and CI, Udibo's hosted identity service in production _(not yet tagged)_ |
 | `step-3-user-import` | Users imported into Udibo, clients re-registered _(not yet published)_ |
 
 ## Step 0: the upstream example
@@ -320,7 +320,9 @@ drops the `@node-oauth` packages, PKCE advisory included. What remains:
 
 Do not deploy step 1 without fixing those.
 
-## Run it
+### Run step 1
+
+Check out `step-1-udibo-package` to run it.
 
 Requirements: Node.js 22.12 or later.
 
@@ -378,18 +380,268 @@ revokes either token. `GET /public` needs no token.
 `AUTHORIZATION_CODE_LIFETIME` (seconds) default to one hour, two weeks and five
 minutes.
 
+## Step 2: sign in through an identity provider
+
+Step 2 hands authorization to an identity provider. The app stops issuing
+tokens and becomes two things:
+
+- **An OAuth client.** `GET /login` sends the browser to the provider's
+  authorization endpoint with the authorization code grant, a PKCE (S256)
+  challenge and a `state`. `GET /callback` checks the response's `iss`
+  ([RFC 9207](https://www.rfc-editor.org/rfc/rfc9207)), exchanges the code
+  with the client's secret, reads the user from the provider's userinfo
+  endpoint and starts a new session. `POST /logout` ends it. `DirectClient`
+  from `@udibo/oauth2/client` does the protocol work.
+- **A resource server.** `/protected` stays behind `ExpressResourceServer`'s
+  `protect()`, now with a `JwksTokenReader`. It verifies the provider's JWT
+  access tokens ([RFC 9068](https://www.rfc-editor.org/rfc/rfc9068)) against
+  the provider's published keys and accepts only tokens issued for this API's
+  audience. No network call is made per request once the keys are cached. It
+  answers as before, naming the user, or the machine client when the token
+  has no user.
+
+What goes: the `/oauth` routes and the metadata document, the authorization
+page and its form route, `model.js` and `db.js`, the contract suite that
+tested them, `body-parser` and `dotenv` (`npm start` reads `.env` with
+Node's `--env-file-if-exists`). `/public` and `/protected` keep their
+answers, and `/home` is the page a signed-in user lands on.
+
+`seed.js` stays as step 1 left it. The app no longer reads it, but its users
+are what step 3 imports into Udibo.
+
+The same code runs against the local identity provider and against a Udibo
+tenant. Only the environment changes.
+
+### Configuration
+
+The app reads these from the environment. `npm start` also reads a `.env`
+file; copy [`.env.example`](.env.example), which points at the local provider,
+and keep `.env` out of version control. Step 1's `ISSUER`, `SIGN_IN_LIFETIME`
+and token lifetimes are gone: the provider sets them.
+
+| Variable | What it is |
+| --- | --- |
+| `AUTH_ISSUER` | The identity provider's issuer URL. The app discovers every endpoint from it. |
+| `AUTH_CLIENT_ID` | The app's client id at the provider. |
+| `AUTH_CLIENT_SECRET` | The app's client secret. The app is a confidential client, so it keeps the secret on the server. |
+| `AUTH_REDIRECT_URI` | The callback URL registered for the client, exactly: `https://<your app>/callback`. |
+| `AUTH_AUDIENCE` | The audience the provider puts on access tokens for this API. `/protected` refuses a token for any other. |
+| `AUTH_SCOPE` | Optional. The scope the app signs in with; `openid profile` by default. |
+| `AUTH_POST_LOGOUT_REDIRECT_URI` | Optional. Where the provider sends the browser after sign-out, when it supports that. It must be registered for the client. |
+| `SESSION_SECRET` | Required; the app will not start without it. Signs the session cookie. Long and random, and different in every environment. |
+| `SESSION_TTL_SECONDS` | Optional. How long a signed-in session lasts; eight hours by default. See [Sessions](#sessions). |
+| `TRUST_PROXY` | Optional. Set it when a proxy in front of the app terminates TLS, to what Express's [`trust proxy`](https://expressjs.com/en/guide/behind-proxies.html) setting takes: `loopback`, a hop count such as `1`, or the proxy's addresses. |
+| `NODE_ENV` | Set it to `production` outside a local run. |
+| `PORT` | The port to listen on; 8080 by default. |
+
+### Run it against the local identity provider
+
+Requirements: Node.js 22.12 or later.
+
+`@udibo/oauth2` ships a development identity provider, configured here by
+[`idp.json`](idp.json): the synthetic users from `seed.js`, under the same
+ids, this app's client, two machine clients, and step 1's three clients with
+their redirect URIs. Its state lives in memory, and it is for development and
+CI only.
+
+```sh
+npm ci
+cp .env.example .env
+npx udibo-oauth2 idp dev --config idp.json   # in one terminal: http://127.0.0.1:9000
+npm start                                    # in another: http://127.0.0.1:8080
+```
+
+Open `http://127.0.0.1:8080/home` and sign in as `alice` / `alice-password`.
+Use `127.0.0.1` rather than `localhost`: the issuer and the registered
+redirect URI name `127.0.0.1`, and the session cookie belongs to the host you
+open.
+
+A machine client gets a token for this API from the provider:
+
+```sh
+curl -u example-machine:example-machine-secret \
+  -d grant_type=client_credentials \
+  http://127.0.0.1:9000/token
+```
+
+Then call `GET http://127.0.0.1:8080/protected` with
+`Authorization: Bearer <access_token>`. A token from `other-api-machine`,
+which the provider issues for another audience, is refused with `401`.
+
+### What step 1's clients see
+
+Step 1's clients, `example-client`, `other-client` and `public-client`, used
+the app as their authorization server. At step 2 the app has no authorization
+endpoints, so each of them moves to the provider:
+
+- **Endpoints.** The client reads them from the provider's discovery
+  document, `<issuer>/.well-known/openid-configuration`, instead of the app's
+  `/.well-known/oauth-authorization-server`, which is gone. The local
+  provider's are `/authorize`, `/token`, `/revoke` and `/introspect`.
+- **Registration.** Each client is registered at the provider with the
+  redirect URIs it had. `idp.json` does this for the local provider, under the
+  same ids and secrets, so you can try a client unchanged apart from its
+  endpoints. On a Udibo tenant, register each one in the dashboard; it gets a
+  new client id and secret there, and nothing imports step 1's. Client
+  secrets are configuration, not data to migrate: hand each client its new
+  ones the way you handed it the old.
+- **The request.** Unchanged from step 1: PKCE (S256) and `state` on every
+  authorization request, and the scope it asked for before. The provider's
+  tokens for these clients are JWTs for this API's audience, so `/protected`
+  accepts them.
+- **The switch.** Step 1 kept every token in memory, so stopping it ends
+  every code and token, as any restart of step 1 does. Clients switch their
+  endpoints and credentials when step 1 stops, and users sign in again at the
+  provider. Their `iss` check now expects the provider's issuer.
+
+Until step 3, your existing users have no account at a Udibo tenant. Move a
+live app only once step 3 has imported them.
+
+### Point it at a Udibo tenant
+
+Register the app in your tenant's dashboard as described in
+[Connect your first application](https://www.udibo.com/docs/identity/get-started):
+
+1. Create a **confidential** application with the **authorization code**
+   grant, and register its callback URL exactly, for example
+   `https://app.example.com/callback`. Register a post-logout redirect URI too
+   if you set `AUTH_POST_LOGOUT_REDIRECT_URI`.
+2. Choose **JWT** access tokens, with your API's origin as the **audience**,
+   for example `https://app.example.com`.
+3. Allow the `openid` and `profile` scopes.
+4. Put the tenant's issuer, the client id and secret, the callback URL and
+   the audience in the app's environment. Nothing else changes.
+
+Use separate registrations for development and production. Each environment
+keeps its client secret in its own secret store.
+
+### Sign-out
+
+`POST /logout` ends the app's session. When the provider advertises an
+`end_session_endpoint`, the app then sends the browser there with an
+`id_token_hint`, so the provider's session ends too. The local identity
+provider does not advertise one
+([udibo/oauth2#177](https://github.com/udibo/oauth2/issues/177)), so after
+signing out there, the next sign-in completes without asking for the password
+again. Sign-out takes a `POST`: a link or an image on another page cannot sign
+a user out, and the `SameSite=Lax` session cookie is not sent with a
+cross-site `POST`.
+
+`/protected` verifies tokens locally, so it does not see a revocation at the
+provider: a revoked access token keeps working until it expires. Keep access
+tokens short-lived.
+
+### Sessions
+
+The app keeps sessions in memory with
+[`memorystore`](https://github.com/roccomuso/memorystore), which drops each
+session once its lifetime has passed and checks for expired ones every minute.
+A session that only waits for a sign-in to finish lives ten minutes, as long
+as a pending sign-in may. A signed-in session lives `SESSION_TTL_SECONDS` from
+sign-in.
+
+The session cookie is `HttpOnly` and `SameSite=Lax`, and `Secure` whenever
+`AUTH_REDIRECT_URI` is an `https` URL. Behind a proxy that terminates TLS, the
+app sees plain HTTP unless `TRUST_PROXY` lets it read the proxy's
+`X-Forwarded-Proto`; without it, `express-session` will not send a `Secure`
+cookie, and sign-in cannot finish.
+
+CORS, open to any origin on every route through step 1, now covers only
+`/protected` and `/public`. They read no cookie, and the pages that do send no
+CORS headers.
+
+An unexpected error gets a `500` with a fixed message, and the details go to
+the log. Set `NODE_ENV=production` as well, as Express recommends for any
+production deployment.
+
+### Protocol changes the behaviour tests record
+
+The behaviour tests now sign in through the provider, filling in its sign-in
+page over HTTP as a browser would. Without `AUTH_ISSUER` set, they start the
+local provider from `idp.json` on a free port, with five-second access tokens,
+and stop it when they finish.
+
+The step-1 behaviours that still belong to the app keep their tests:
+
+| Test | At step 2 | Why |
+| --- | --- | --- |
+| Serves the public resource to anyone | Unchanged. | |
+| Serves the protected resource for the user's access token, naming the user | The token is the provider's JWT, from a user's sign-in, and `accessedBy` is its subject. | The provider issues the tokens. |
+| Refuses the protected resource without a token, or with an unknown one | Unchanged, with `WWW-Authenticate: Bearer`. An ID token is refused too. | |
+| Allows any origin to call the API from a browser | Now `/protected` and `/public` only; a page answers no CORS headers. | The app now has pages that read a session cookie. |
+| Expires access tokens | Waits out the provider's access-token lifetime; skipped against a provider whose tokens live longer than a minute. | The provider sets the lifetime. |
+| Starts a new session when a user signs in | The new session starts at the callback, and the session that started the sign-in is no longer honoured. | The provider signs users in. |
+| Refuses a wrong password | At the provider's sign-in page, which then sends no code to the app. | Same. |
+| Redirects to the client with a code, its state and the issuer | The app now checks them: a callback whose `iss` names another issuer is refused, and the genuine one still completes. | RFC 9207 is now the app's check to make. |
+
+The tests of the authorization page, the authorization and token endpoints,
+PKCE, refresh rotation, revocation, introspection and the metadata document
+are gone. Those endpoints are the provider's now, and the app has none of
+them. One test checks that a step-1 client, registered at the local provider
+with its old redirect URI, signs a user in there and calls `/protected` with
+the token it gets.
+
+New at step 2:
+
+- A callback is accepted only from the browser that started the sign-in. One
+  carrying another browser's code and `state` is refused, and the code stays
+  unspent, so an attacker cannot sign a victim in to the attacker's account.
+- A callback with an unknown `state`, an `error` or no code is refused,
+  without a session.
+- `/protected` refuses a token the provider issued for another audience.
+- Sign-out ends the session and follows the provider's end-session endpoint
+  when there is one; a `GET` does not sign out.
+- The return path is checked twice, each check with its own test: when
+  `/login` records it, and again when the callback follows it.
+- Sessions of sign-ins started and never finished are dropped once their
+  lifetime passes, the session cookie is `Secure` when the app is served over
+  `https`, and the app refuses to start without `SESSION_SECRET`.
+- An unexpected error is answered with a fixed message.
+
+### What step 2 still keeps
+
+`npm audit` reports no advisories at step 2 (checked 2026-11-06).
+
+- **Sessions live in the app's memory.** They expire and are dropped, but a
+  restart signs everyone out, and instances do not share them: use a shared
+  session store before running more than one instance. Every anonymous visit
+  to `/login` holds a session for up to ten minutes, so put a rate limit in
+  front of `/login` on a public deployment.
+- **`seed.js` still holds step 1's users with plain-text passwords**, until
+  step 3 imports them.
+- **`/protected` checks no scope**, as in every step before.
+
 ## Test
 
 ```sh
 npm test
-npm run test:contract
 ```
 
 The behaviour tests (`node:test`, `test/`) start the app on a port the system
-picks and set every lifetime to three seconds, so one test can wait them out.
-The contract tests (Vitest, `contract/`) run the stores in `model.js` through
-`@udibo/oauth2`'s contract suites, including concurrent rotations and code
-exchanges. Neither needs a database or network service.
+picks. Without `AUTH_ISSUER` set, they also start the local identity provider
+from `idp.json` on a free port and stop it when they finish, so they need no
+database or network service.
+
+### Test against a Udibo tenant
+
+With `AUTH_ISSUER` set, the same tests run against that provider instead,
+such as a Udibo test tenant holding synthetic users only. They then read
+every value from the environment:
+
+| Variable | What it is |
+| --- | --- |
+| `AUTH_ISSUER`, `AUTH_CLIENT_ID`, `AUTH_CLIENT_SECRET`, `AUTH_REDIRECT_URI`, `AUTH_AUDIENCE` | The app's registration, as in [Configuration](#configuration) |
+| `TEST_USERNAME`, `TEST_PASSWORD` | A synthetic test user |
+| `TEST_MACHINE_CLIENT_ID`, `TEST_MACHINE_CLIENT_SECRET` | A client-credentials client whose tokens carry the app's audience |
+| `TEST_OTHER_AUDIENCE_CLIENT_ID`, `TEST_OTHER_AUDIENCE_CLIENT_SECRET` | A client-credentials client whose tokens carry another audience |
+
+The tests that need a second user or a step-1 client skip there, and so does
+the expiry test when the tenant's access tokens live longer than a minute.
+
+The [Live tenant](.github/workflows/live-tenant.yml) workflow runs them weekly
+and on demand, reading those values from repository secrets named `UDIBO_*`
+(`UDIBO_ISSUER`, `UDIBO_TEST_USERNAME` and so on). Until the secrets are set,
+it reports that it skipped and passes.
 
 ## Tested with
 
@@ -397,6 +649,7 @@ exchanges. Neither needs a database or network service.
 | --- | --- | --- |
 | `step-0-upstream` | 22, 24 and 26 (local) | 2026-11-05 |
 | `step-1-udibo-package` | 22, 24 and 26 (local) | 2026-12-05 |
+| `step-2-udibo-idp` | 22, 24 and 26 (local), against the local identity provider | 2026-11-06 |
 
 ## The upstream example's README
 
