@@ -11,7 +11,8 @@
  * must export `{ users: [{ username, password }] }`. The records go to
  * <file>.partial, created with mode 0600, which becomes <file> only once
  * every user is written; the command refuses a path that already exists, and
- * removes the partial file when it fails or is interrupted (SIGINT, SIGTERM).
+ * removes the partial file when it fails or is interrupted (SIGHUP, SIGINT,
+ * SIGTERM).
  * It never writes the records to stdout.
  */
 
@@ -23,7 +24,7 @@ const MIN_COST = 10;
 const MAX_COST = 12;
 const DEFAULT_COST = MAX_COST;
 const FILE_MODE = 0o600;
-const SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143 };
+const SIGNAL_EXIT_CODES = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
 const DEFAULT_SOURCE = path.join(__dirname, "..", "seed.js");
 const USAGE = `Usage: npm run export:users -- <file> [--cost=${MIN_COST}..${MAX_COST}] [--from=<module>]`;
 
@@ -43,10 +44,11 @@ function refuseExisting(file) {
 }
 
 /**
- * Exports `users` (`{ username, password }` each) to a new file at `file`,
- * writing `<file>.partial` and moving it into place once complete. Resolves
- * with the number of users written. Rejects, leaving neither file, when the
- * export fails or `options.signal` aborts.
+ * Exports `users` (`{ username, password }` each, any iterable) to a new file
+ * at `file`, writing `<file>.partial` and moving it into place once complete.
+ * Resolves with `{ count, truncated }`: the users written, and how many of
+ * their passwords are longer than the 72 bytes bcrypt reads. Rejects, leaving
+ * neither file, when the export fails or `options.signal` aborts.
  */
 async function exportUsers(users, file, options = {}) {
   const cost = checkCost(options.cost === undefined ? DEFAULT_COST : options.cost);
@@ -55,6 +57,8 @@ async function exportUsers(users, file, options = {}) {
 
   refuseExisting(file);
   let fd = fs.openSync(partial, "wx", FILE_MODE);
+  let count = 0;
+  let truncated = 0;
 
   try {
     fs.fchmodSync(fd, FILE_MODE);
@@ -62,6 +66,10 @@ async function exportUsers(users, file, options = {}) {
       signal?.throwIfAborted();
       const record = { username: user.username, legacyCredential: await bcrypt.hash(user.password, cost) };
       fs.writeSync(fd, JSON.stringify(record) + "\n");
+      count += 1;
+      if (bcrypt.truncates(user.password)) {
+        truncated += 1;
+      }
     }
     signal?.throwIfAborted();
     fs.fsyncSync(fd);
@@ -75,7 +83,7 @@ async function exportUsers(users, file, options = {}) {
     fs.rmSync(partial, { force: true });
   }
 
-  return users.length;
+  return { count, truncated };
 }
 
 function parseArguments(args) {
@@ -131,11 +139,14 @@ async function main(args) {
   }
 
   try {
-    const count = await exportUsers(loadUsers(options.from), options.file, {
+    const { count, truncated } = await exportUsers(loadUsers(options.from), options.file, {
       cost: options.cost,
       signal: controller.signal,
     });
     console.error(`Exported ${count} users to ${options.file} (bcrypt cost ${options.cost}, mode 0600).`);
+    if (truncated > 0) {
+      console.error(`${truncated} of the passwords are longer than 72 bytes; bcrypt checks only their first 72.`);
+    }
     console.error("The file holds a hash of every password. Delete it once the import is verified.");
     return 0;
   } catch (error) {

@@ -114,6 +114,79 @@ test("refuses to overwrite an existing file and leaves it as it was", async () =
   assert.equal(fs.readFileSync(file, "utf8"), "keep me\n");
 });
 
+test("refuses a partial file already in place, or a link there, and leaves its target as it was", async () => {
+  const leftover = path.join(directory, "leftover.ndjson");
+  fs.writeFileSync(`${leftover}.partial`, "an earlier run's records\n", { mode: 0o644 });
+  await assert.rejects(exporter.exportUsers(seed.users, leftover, { cost: 10 }), { code: "EEXIST" });
+  assert.equal(fs.readFileSync(`${leftover}.partial`, "utf8"), "an earlier run's records\n");
+  assert.equal(fs.existsSync(leftover), false);
+
+  const linked = path.join(directory, "linked.ndjson");
+  const target = path.join(directory, "link-target.txt");
+  fs.writeFileSync(target, "someone else's file\n", { mode: 0o644 });
+  fs.symlinkSync(target, `${linked}.partial`);
+  await assert.rejects(exporter.exportUsers(seed.users, linked, { cost: 10 }), { code: "EEXIST" });
+  assert.equal(fs.readFileSync(target, "utf8"), "someone else's file\n");
+  assert.equal(fs.statSync(target).mode & 0o777, 0o644);
+  assert.equal(fs.existsSync(linked), false);
+});
+
+test("refuses an existing file before reading a single user", async () => {
+  const file = path.join(directory, "existing-early.ndjson");
+  fs.writeFileSync(file, "keep me\n");
+  let read = false;
+  function* users() {
+    read = true;
+    yield* seed.users;
+  }
+
+  await assert.rejects(exporter.exportUsers(users(), file, { cost: 10 }), { code: "EEXIST" });
+  assert.equal(read, false);
+  assert.equal(fs.existsSync(`${file}.partial`), false);
+});
+
+test("leaves a file that appears while the export runs as it was, and removes its own", async () => {
+  const file = path.join(directory, "appeared.ndjson");
+  function* users() {
+    yield* seed.users;
+    fs.writeFileSync(file, "written meanwhile\n");
+  }
+
+  await assert.rejects(exporter.exportUsers(users(), file, { cost: 10 }), { code: "EEXIST" });
+  assert.equal(fs.readFileSync(file, "utf8"), "written meanwhile\n");
+  assert.equal(fs.existsSync(`${file}.partial`), false);
+});
+
+test("says how many passwords are longer than the 72 bytes bcrypt reads, and names none", () => {
+  const long = "p".repeat(80);
+  const from = path.join(directory, "long-passwords.js");
+  fs.writeFileSync(from, `module.exports = ${JSON.stringify({
+    users: [{ username: "short", password: "short-password" }, { username: "long", password: long }],
+  })};\n`);
+  const result = run([path.join(directory, "long.ndjson"), "--cost=10", `--from=${from}`]);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /1 of the passwords are longer than 72 bytes/);
+  assert.equal(result.stderr.includes(long), false);
+});
+
+test("writes no plain-text password to stderr when the export fails", () => {
+  const from = path.join(directory, "bad-password.js");
+  fs.writeFileSync(from, `module.exports = ${JSON.stringify({
+    users: [{ username: "first", password: "first-secret-password" }, { username: "second", password: 987654321 }],
+  })};\n`);
+  const file = path.join(directory, "bad-password.ndjson");
+  const result = run([file, "--cost=10", `--from=${from}`]);
+
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.notEqual(result.stderr, "");
+  assert.equal(result.stderr.includes("first-secret-password"), false);
+  assert.equal(result.stderr.includes("987654321"), false);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.existsSync(`${file}.partial`), false);
+});
+
 test("removes the file when the export fails part way", async () => {
   const file = path.join(directory, "partial.ndjson");
   const users = [{ username: "first", password: "first-password" }, { username: "second", password: null }];
@@ -144,31 +217,32 @@ test("needs an output file and never falls back to stdout", () => {
   assert.match(result.stderr, /Usage: npm run export:users -- <file>/);
 });
 
-test("stops promptly and leaves no file behind when interrupted with Ctrl-C part way", async () => {
-  const from = usersModule(200);
-  const file = path.join(directory, "interrupted.ndjson");
-  const child = childProcess.spawn(process.execPath, [SCRIPT, file, `--from=${from}`], { stdio: "ignore" });
-  const exited = new Promise((resolve) => {
-    child.once("exit", (code, signal) => resolve({ code, signal }));
-  });
+for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]]) {
+  test(`stops promptly and leaves no file behind when interrupted with ${signal} part way`, async () => {
+    const from = usersModule(200);
+    const file = path.join(directory, `interrupted-${signal}.ndjson`);
+    const child = childProcess.spawn(process.execPath, [SCRIPT, file, `--from=${from}`], { stdio: "ignore" });
+    const exited = new Promise((resolve) => {
+      child.once("exit", (exitCode, exitSignal) => resolve({ code: exitCode, signal: exitSignal }));
+    });
 
-  try {
-    const deadline = Date.now() + 20000;
-    while (!hasRecord(file) && !hasRecord(`${file}.partial`)) {
-      assert.ok(Date.now() < deadline, "the export wrote no record within 20 seconds");
-      assert.equal(child.exitCode, null, "the export finished before it could be interrupted");
-      await wait(50);
+    try {
+      const deadline = Date.now() + 20000;
+      while (!hasRecord(file) && !hasRecord(`${file}.partial`)) {
+        assert.ok(Date.now() < deadline, "the export wrote no record within 20 seconds");
+        assert.equal(child.exitCode, null, "the export finished before it could be interrupted");
+        await wait(50);
+      }
+      child.kill(signal);
+      const interrupted = Date.now();
+      const result = await exited;
+
+      assert.ok(Date.now() - interrupted < 5000, `the export kept hashing after ${signal}`);
+      assert.equal(result.code, code);
+      assert.equal(fs.existsSync(file), false, `the interrupted export left ${file}`);
+      assert.equal(fs.existsSync(`${file}.partial`), false, `the interrupted export left ${file}.partial`);
+    } finally {
+      child.kill();
     }
-    child.kill("SIGINT");
-    const interrupted = Date.now();
-    const result = await exited;
-
-    assert.ok(Date.now() - interrupted < 5000, "the export kept hashing after Ctrl-C");
-
-    assert.equal(result.code, 130);
-    assert.equal(fs.existsSync(file), false, `the interrupted export left ${file}`);
-    assert.equal(fs.existsSync(`${file}.partial`), false, `the interrupted export left ${file}.partial`);
-  } finally {
-    child.kill();
-  }
-});
+  });
+}
