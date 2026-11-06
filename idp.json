@@ -1,0 +1,106 @@
+{
+  "port": 9000,
+  "consent": "auto",
+  "scopesSupported": [
+    "openid",
+    "profile",
+    "read",
+    "write"
+  ],
+  "accessTokenLifetime": 300,
+  "grants": {
+    "authorization_code": true,
+    "client_credentials": true,
+    "refresh_token": true,
+    "password": false
+  },
+  "users": [
+    {
+      "id": "user-alice",
+      "username": "alice",
+      "password": "alice-password",
+      "claims": {
+        "name": "Alice Example"
+      }
+    },
+    {
+      "id": "user-bob",
+      "username": "bob",
+      "password": "bob-password",
+      "claims": {
+        "name": "Bob Example"
+      }
+    }
+  ],
+  "clients": [
+    {
+      "id": "example-app",
+      "secret": "example-app-secret",
+      "redirectUris": [
+        "http://127.0.0.1:8080/callback",
+        "http://127.0.0.1:8080/public"
+      ],
+      "grants": [
+        "authorization_code"
+      ],
+      "accessTokenFormat": "jwt",
+      "audience": "http://127.0.0.1:8080"
+    },
+    {
+      "id": "example-machine",
+      "secret": "example-machine-secret",
+      "grants": [
+        "client_credentials"
+      ],
+      "accessTokenFormat": "jwt",
+      "audience": "http://127.0.0.1:8080"
+    },
+    {
+      "id": "other-api-machine",
+      "secret": "other-api-machine-secret",
+      "grants": [
+        "client_credentials"
+      ],
+      "accessTokenFormat": "jwt",
+      "audience": "https://other-api.example.test"
+    },
+    {
+      "id": "example-client",
+      "secret": "example-secret",
+      "redirectUris": [
+        "http://localhost:3000/callback"
+      ],
+      "grants": [
+        "authorization_code",
+        "refresh_token"
+      ],
+      "accessTokenFormat": "jwt",
+      "audience": "http://127.0.0.1:8080"
+    },
+    {
+      "id": "other-client",
+      "secret": "other-secret",
+      "redirectUris": [
+        "http://localhost:3002/callback"
+      ],
+      "grants": [
+        "authorization_code",
+        "refresh_token"
+      ],
+      "accessTokenFormat": "jwt",
+      "audience": "http://127.0.0.1:8080"
+    },
+    {
+      "id": "public-client",
+      "redirectUris": [
+        "http://localhost:3004/callback"
+      ],
+      "grants": [
+        "authorization_code",
+        "refresh_token"
+      ],
+      "accessTokenFormat": "jwt",
+      "audience": "http://127.0.0.1:8080"
+    }
+  ]
+}
