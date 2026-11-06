@@ -5,10 +5,12 @@
   "main": "index.js",
   "scripts": {
     "start": "node --env-file-if-exists=.env index.js",
-    "test": "node --test --test-concurrency=1 \"test/*.test.js\""
+    "test": "node --test --test-concurrency=1 \"test/*.test.js\"",
+    "export:users": "node scripts/export-users.js"
   },
   "dependencies": {
     "@udibo/oauth2": "0.46.0",
+    "bcryptjs": "3.0.3",
     "cors": "2.8.6",
     "ejs": "5.0.2",
     "express": "4.22.3",
