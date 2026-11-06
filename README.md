@@ -13,7 +13,7 @@ that step changes.
 | Tag | What the app runs on |
 | --- | --- |
 | `step-0-upstream` | The upstream example, fixed only as far as it needs to run |
-| `step-1-udibo-package` | `@udibo/oauth2` as its own authorization and resource server _(not yet published)_ |
+| `step-1-udibo-package` | `@udibo/oauth2` as its own authorization and resource server |
 | `step-2-udibo-idp` | Udibo's hosted identity service _(not yet published)_ |
 | `step-3-user-import` | Users imported into Udibo, clients re-registered _(not yet published)_ |
 
@@ -104,16 +104,200 @@ them.
 
 Do not deploy step 0.
 
+## Step 1: `@udibo/oauth2` as the authorization and resource server
+
+Step 1 keeps Express, the upstream file layout, the in-memory store, the seed
+and the authorization page, and replaces `@node-oauth/express-oauth-server`
+and `@node-oauth/oauth2-server` with
+[`@udibo/oauth2`](https://github.com/udibo/oauth2):
+
+- `index.js` mounts `ExpressAuthorizationServer`'s `routes()` at `/oauth`,
+  before the body parsers, because the endpoints read the raw form
+  themselves. `/protected` sits behind `ExpressResourceServer`'s `protect()`.
+- `model.js` holds in-memory implementations of the package's service
+  interfaces, over the maps in `db.js`. `contract/stores.test.mjs` runs them
+  through the package's contract suites.
+
+The app stays CommonJS. It loads the package, which is ESM only, with
+`require()`, and that is why it needs Node.js 22.12 or later. Step 1 pins
+`@udibo/oauth2` 0.46.0 and every other dependency to an exact version.
+
+### Grants
+
+The clients keep the grants they had: the authorization code grant and
+refresh. The server now offers only those two. The password and client
+credentials grants, which step 0's `oauth2-server` understood but no client
+was given, are now unknown to it: a request for either is refused with
+`unsupported_grant_type`.
+
+- **Authorization code:** PKCE (S256) is required of every client,
+  confidential ones included, and so is `state`. A code is bound to its
+  challenge, and an exchange must present the matching `code_verifier`. The
+  seeded clients are confidential, so they still authenticate with their
+  secrets when they exchange a code.
+- **Refresh:** every refresh rotates the refresh token. Presenting a token
+  that rotation already replaced revokes the whole rotation family, so a
+  stolen refresh token and the legitimate client cannot both keep refreshing.
+  Presenting a code a second time revokes what it issued, and every rotation
+  of it.
+
+### Sign-in and consent
+
+Sign-in and consent stay one form, as in step 0, but the decision is no
+longer posted to the authorization endpoint with the request's parameters.
+
+1. `GET /oauth/authorize` checks the client, the redirect URI, `state`,
+   `response_type` and the PKCE challenge before it renders anything. The
+   page then carries only an id for this request, which the session keeps
+   with the exact authorize URL.
+2. The form posts the id, the user's credentials and the button to
+   `POST /oauth/authorize`. A post whose id the session did not issue is
+   refused with 400; that id is the form's CSRF token. A wrong password is
+   refused with 401, as in step 0.
+3. An approval starts a new session, recording the user and the decision,
+   and sends the browser back to the authorize URL with a 303. A denial does
+   the same without a user.
+4. On that second visit, `authenticateUser` spends the decision if it is for
+   that exact URL, and the server redirects to the client with a code, or
+   with `error=access_denied`. Any other request finds no decision and gets
+   the page.
+
+The decision is never read from the authorize URL's query, because the client
+builds that URL. Sessions use `express-session`, behind an HttpOnly,
+`SameSite=Lax` cookie. Nothing else is kept in them: the user still types
+their password on every authorization.
+
+### What changed at the protocol level
+
+- **Errors return to the client.** Once the server has checked the redirect
+  URI, an authorization error redirects to it with `error`, `state` and `iss`
+  ([RFC 9207](https://www.rfc-editor.org/rfc/rfc9207)), as RFC 6749 §4.1.2.1
+  specifies. An unknown client or an unregistered redirect URI is still
+  answered on this server, with 401 `invalid_client` or
+  `unauthorized_client`, and never redirected.
+- **A request without `scope` gets `read`**
+  ([RFC 6749 §3.3](https://www.rfc-editor.org/rfc/rfc6749#section-3.3)),
+  instead of failing with a 503.
+- **A refresh that asks for more scope is refused without spending the
+  refresh token.**
+- **A failed code exchange spends the code**, whatever the reason, so a code
+  presented by the wrong client, or with the wrong verifier, cannot be tried
+  again.
+- **Revocation** (`POST /oauth/revoke`,
+  [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009)) and **introspection**
+  (`POST /oauth/introspect`, [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662))
+  are new, and so is the metadata document at
+  `/.well-known/oauth-authorization-server`. A client can revoke only its own
+  tokens, and introspection answers only a confidential client asking about a
+  token issued to it; anyone else gets `{"active":false}`.
+- **The token endpoint answers 401 `invalid_client`** for a code or refresh
+  token issued to another client. Step 0 answered 400 `invalid_grant`, which
+  is what RFC 6749 §5.2 specifies; this is filed as
+  [udibo/oauth2#179](https://github.com/udibo/oauth2/issues/179).
+
+### The cutover
+
+Everything step 0 holds is in memory, so stopping it ends every code and
+token, as any restart of step 0 does. There is nothing to migrate:
+
+1. Every client must send a PKCE challenge (S256) and `state` on
+   `/oauth/authorize`, and the matching `code_verifier` when it exchanges the
+   code. Do this before the cutover; step 0 ignores both.
+2. Stop step 0 and start step 1, with `ISSUER` set to the site's origin and
+   `SESSION_SECRET` to a long random value.
+3. Users sign in again the next time a client asks them to, and each client
+   exchanges the new code. Client ids and secrets are unchanged.
+
+To roll back, stop step 1 and start step 0; the tokens step 1 issued are lost
+the same way.
+
+### From the `@node-oauth/oauth2-server` model to `@udibo/oauth2`
+
+Each method of step 0's model, and what does its job in step 1. The token
+methods live on `TokenService`, which extends `AbstractTokenService`. The code
+methods live on `AuthorizationCodeService`, which extends
+`AbstractAuthorizationCodeService`. The client methods live on
+`ClientService`, which implements `ClientServiceInterface`.
+
+| `@node-oauth/oauth2-server` 5.x model method | `@udibo/oauth2` equivalent | Notes |
+| --- | --- | --- |
+| `getAccessToken(accessToken)` | `TokenReaderInterface.getToken(accessToken)` | What `protect()` calls. Returns `undefined` for a revoked token. The resource server checks the expiry itself. |
+| `getClient(clientId, clientSecret)` | `ClientServiceInterface.get(id)` and `getAuthenticated(id, secret)` | One method became two: `get` looks up a client with no credential, as `/authorize` does. `getAuthenticated` checks one: a confidential client only with its correct secret, compared in constant time, and a public client only when it presents none. |
+| `getUser(username, password)` | No equivalent | Only the password grant calls it. The authorization form uses `UserService.getAuthenticated`, and `authenticateUser` uses its `get(id)`. |
+| `getUserFromClient(client)` | `ClientServiceInterface.getUser(client)` | Only client credentials calls it, which step 1 does not offer. It returns the user a client acts for, if any; the seeded clients have none. |
+| `saveToken(token, client, user)` | `save(token)`, `exchangeCode(code, token)`, `rotate(current, next)` | The code grant calls `exchangeCode`, which claims the code and stores the token in one step. The refresh grant calls `rotate`. `save` stores any other first issuance. |
+| `getRefreshToken(refreshToken)` | `getRefreshToken(refreshToken)` | Returns live tokens only, with `familyId`. Revoked and rotated-out tokens come from `getRevokedRefreshToken`. |
+| `revokeToken(token)` | `rotate(current, next)` for a refresh, and `revoke(token, hint)` for revocation | `oauth2-server` called `revokeToken` to spend the old refresh token before saving the new one, and step 0's deleted only the access token. `rotate` spends the old pair and stores the new one in one step, holding a lock on the rotation family. `revoke` serves `POST /oauth/revoke`, which `oauth2-server` 5.x does not have. |
+| `saveAuthorizationCode(code, client, user)` | `AuthorizationCodeServiceInterface.save(authorizationCode)` | Also stores the PKCE challenge and method, which step 0's model dropped. |
+| `getAuthorizationCode(authorizationCode)` | `get(code)` | |
+| `revokeAuthorizationCode(code)` | `revoke(code)`, or `exchangeCode` on the token service | It must answer `true` only for the call that removed a live code. |
+| `validateScope(user, client, scope)` | `acceptedScope(client, user, scope)` | Same job: refuse a scope outside `read` and `write`, and give a request without one `read`. The arguments come in a different order, and the scope is a `BasicScope`, not the array of strings 5.x passes. |
+| `verifyScope(accessToken, scope)` | `protect(requiredScope)` or `requireScope(scope)` | Scope is checked in middleware, not in the store. `/protected` still requires none. |
+| `generateAccessToken`, `generateRefreshToken`, `generateAuthorizationCode` | `generateAccessToken`, `generateRefreshToken`, `generateCode` | Kept, so tokens and codes have step 0's hex format. |
+| — | `revokeCode(code, client, codeVerifierHash)` | New. When a spent code is presented again, it revokes what the code issued, and every rotation of it ([RFC 6819 §4.4.1.1](https://www.rfc-editor.org/rfc/rfc6819#section-4.4.1.1)). It does so only for the client the code was issued to. |
+| — | `getRevokedRefreshToken(refreshToken)` and `revokeFamily(familyId)` | New. Together they turn on refresh-token reuse detection. |
+
+### Protocol changes the behaviour tests record
+
+The step-0 tests still run, and each one changed only where the protocol
+changed on purpose:
+
+| Test | Change | Why |
+| --- | --- | --- |
+| Every authorization request and code exchange | Carries an S256 `code_challenge`, and the exchange its `code_verifier`. | PKCE is required. |
+| The form submission | Keeps the session cookie, posts the page's request id, and follows the 303 back to the authorize URL. | The decision is recorded in the session, not posted to the authorization endpoint with the request. |
+| Renders a form carrying the authorization request | The form carries only the request's id. | Same. |
+| Escapes every request value it echoes | Checks the scope, the one request value the page still echoes. An unknown client is refused before anything renders. | The client is checked before the page renders. |
+| Redirects to the client with a code and its state | Also checks the callback's `iss`. | RFC 9207 issuer identification. |
+| Issues no code when the user denies access | Redirects to the client with `error=access_denied` instead of answering 403. | RFC 6749 §4.1.2.1. |
+| Refuses a request without state; a scope outside read and write; a response type other than code | Redirect to the client with the error instead of answering 400. | Same. |
+| Refuses an unregistered or another client's redirect URI; an unknown client | 401 `unauthorized_client` or `invalid_client` instead of 400 `invalid_client`. Still not redirected. | The package's error codes. |
+| Fails a request without a scope as a server error | Now grants `read`. | A default scope. |
+| Refuses a code exchanged with a different redirect URI, or without one | `invalid_grant` instead of `invalid_request`. | RFC 6749 §5.2. |
+| Refuses a code exchanged by another client | 401 `invalid_client` instead of 400 `invalid_grant`, and the code is spent. | The package's behaviour, filed as udibo/oauth2#179. |
+| Refuses a client that sends no secret | 401 instead of 400. | A confidential client failed to authenticate. |
+| Refuses the password and client credentials grants | `unsupported_grant_type` instead of `unauthorized_client`. | The server offers neither. |
+| Does not bind a code to its challenge; refuses the matching verifier | Replaced by tests that PKCE is required and binds the code. | The PKCE advisory step 0 kept is fixed. |
+| Refuses a refresh that asks for more scope, and spends the refresh token | The refresh token still works afterwards. | Refusal no longer spends it. |
+| Refuses a refresh token presented by another client | 401 `invalid_client` instead of 400 `invalid_grant`. | udibo/oauth2#179. |
+
+The tests added in step 1 cover the form's request id and session, PKCE,
+replay of codes and refresh tokens, revocation, introspection and metadata.
+
+### What step 1 still keeps
+
+The eight advisories step 0's lockfile carried leave with its dependencies:
+`npm audit` reports none at step 1 (checked 2026-11-05). Step 1 takes Express
+4.22.3 and its patched `proxy-addr`, `body-parser` 1.20.9 and EJS 5.0.2, and
+drops the `@node-oauth` packages, PKCE advisory included. What remains:
+
+- **Plain-text passwords and client secrets**, in `seed.js` and in memory,
+  until step 3.
+- **Everything lives in memory**, sessions included. A restart ends every
+  sign-in and token, and the app cannot run as more than one process.
+- **CORS allows any origin on every route**, as in step 0.
+- **`/protected` checks no scope**, as in step 0.
+- **The session cookie is not `Secure`**, so that it works on
+  `http://localhost`. Behind HTTPS it should be.
+
+Do not deploy step 1 without fixing those.
+
 ## Run it
 
-Requirements: Node.js 22 or later.
+Requirements: Node.js 22.12 or later.
 
 ```sh
 npm ci
 npm start          # http://localhost:8080
 ```
 
-Set `PORT` to listen elsewhere, in the environment or a `.env` file.
+Set these in the environment or a `.env` file:
+
+| Variable | Default | What it is |
+| --- | --- | --- |
+| `PORT` | `8080` | Where the server listens |
+| `ISSUER` | `http://localhost:<PORT>` | The server's origin, sent as `iss` and in the metadata |
+| `SESSION_SECRET` | a fixed development value | Signs the session cookie; set a long random value anywhere but your own machine |
 
 The seed has two clients and two users:
 
@@ -128,22 +312,27 @@ The seed has two clients and two users:
 | `bob` | `bob-password` |
 
 Open
-`http://localhost:8080/oauth/authorize?response_type=code&client_id=example-client&redirect_uri=http://localhost:3000/callback&scope=read%20write&state=xyz`,
+`http://localhost:8080/oauth/authorize?response_type=code&client_id=example-client&redirect_uri=http://localhost:3000/callback&scope=read%20write&state=xyz&code_challenge=Ln4yqz2itBVun9P25eDRSlfVcDC1DaQVBlEXDTxFseo&code_challenge_method=S256`,
 sign in as `alice` / `alice-password`, and allow access. The browser lands on
-the callback URL with a `code`; nothing needs to listen there. Exchange the
-code within five minutes:
+the callback URL with a `code`; nothing needs to listen there. The challenge
+is the S256 digest of the verifier below; a real client makes a new verifier
+for every request. Exchange the code, with its verifier, within five
+minutes:
 
 ```sh
 curl -u example-client:example-secret \
   -d grant_type=authorization_code -d code=<code> \
   -d redirect_uri=http://localhost:3000/callback \
+  -d code_verifier=g1jRBkBesgn9WYlP-TmBFqB7AwiHTjtIpvuxpfWWWfQ \
   http://localhost:8080/oauth/token
 ```
 
 Then call `GET /protected` with `Authorization: Bearer <access_token>`.
 Exchange the refresh token with
 `grant_type=refresh_token&refresh_token=<refresh_token>` and the same client
-credentials. `GET /public` needs no token.
+credentials; each refresh returns a new refresh token, and the old one stops
+working. `POST /oauth/revoke` with `token=<token>` and the same credentials
+revokes either token. `GET /public` needs no token.
 
 `ACCESS_TOKEN_LIFETIME`, `REFRESH_TOKEN_LIFETIME` and
 `AUTHORIZATION_CODE_LIFETIME` (seconds) default to one hour, two weeks and five
@@ -153,17 +342,21 @@ minutes.
 
 ```sh
 npm test
+npm run test:contract
 ```
 
-The behaviour tests (`node:test`) start the app on a port the system picks and
-set every lifetime to three seconds, so one test can wait them out. They need
-no database or network service.
+The behaviour tests (`node:test`, `test/`) start the app on a port the system
+picks and set every lifetime to three seconds, so one test can wait them out.
+The contract tests (Vitest, `contract/`) run the stores in `model.js` through
+`@udibo/oauth2`'s contract suites, including concurrent rotations and code
+exchanges. Neither needs a database or network service.
 
 ## Tested with
 
 | Step | Node.js | Last run |
 | --- | --- | --- |
 | `step-0-upstream` | 22, 24 and 26 (local) | 2026-11-05 |
+| `step-1-udibo-package` | 22, 24 and 26 (local) | 2026-11-05 |
 
 ## The upstream example's README
 
