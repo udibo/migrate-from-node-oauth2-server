@@ -15,7 +15,7 @@ that step changes.
 | `step-0-upstream` | The upstream example, fixed only as far as it needs to run |
 | `step-1-udibo-package` | `@udibo/oauth2` as its own authorization and resource server |
 | `step-2-udibo-idp` | Sign-in through an identity provider: the package's local one in development and CI, Udibo's hosted identity service in production |
-| `step-3-user-import` | Users imported into Udibo, clients re-registered _(not yet tagged)_ |
+| `step-3-user-import` | Users imported into Udibo, clients re-registered |
 
 ## Step 0: the upstream example
 
@@ -965,10 +965,10 @@ missing and passes without running the tests.
 
 | Step | Node.js | Last run |
 | --- | --- | --- |
-| `step-0-upstream` | 22, 24 and 26 (local) | 2026-11-05 |
-| `step-1-udibo-package` | 22, 24 and 26 (local) | 2026-11-05 |
-| `step-2-udibo-idp` | 22, 24 and 26 (local), against the local identity provider | 2026-11-06 |
-| `step-3-user-import` | 22, 24 and 26 (local), against the local identity provider; 26 against a local Udibo development server | 2026-11-06 |
+| `step-0-upstream` | 22 and 24 (CI), 26 (local) | 2026-11-05 |
+| `step-1-udibo-package` | 22 and 24 (CI), 26 (local) | 2026-11-05 |
+| `step-2-udibo-idp` | 22 and 24 (CI), 26 (local), against the local identity provider | 2026-11-06 |
+| `step-3-user-import` | 22 and 24 (CI), 26 (local), against the local identity provider; 26 against a local Udibo development server | 2026-11-06 |
 
 ## The upstream example's README
 
