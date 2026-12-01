@@ -10,12 +10,14 @@ then to Udibo's hosted identity service, one tagged step at a time. Each step
 is a commit range you can read on its own; compare two tags to see exactly what
 that step changes.
 
+Use the tags to inspect the code changes. Use this README on `main` for the corrected setup and cutover instructions.
+
 | Tag | What the app runs on |
 | --- | --- |
 | `step-0-upstream` | The upstream example, fixed only as far as it needs to run |
 | `step-1-udibo-package` | `@udibo/oauth2` as its own authorization and resource server |
-| `step-2-udibo-idp` | Sign-in through an identity provider: the package's local one in development and CI, Udibo's hosted identity service in production |
-| `step-3-user-import` | Users imported into Udibo, clients re-registered |
+| `step-2-udibo-idp` | The app delegates sign-in to a configured issuer. Push CI uses a local provider. A separate workflow exercises a hosted Udibo development tenant. |
+| `step-3-user-import` | Export the seeded users for import. The README walks through registering clients again and switching away from the in-memory server. |
 
 ## Step 0: the upstream example
 
@@ -37,8 +39,7 @@ only what was needed, and each commit message lists its changes:
 - **Seed:** `seed.js` holds synthetic clients and users, loaded into the
   in-memory store at startup. Upstream read one client and one user from
   environment variables.
-- **Behaviour tests** for every flow the provider serves, which every later
-  step keeps passing.
+- **Behaviour tests** cover the upstream provider. Step 1 changes assertions for the new protocol. At step 2, tests exercise the app as a client and resource server.
 
 Upstream's client application (`authorization-code/client`) is not included.
 It is a separate app that collects the user's password on its own page and
@@ -135,8 +136,8 @@ was given, are now unknown to it: a request for either is refused with
 - **Authorization code:** PKCE (S256) is required of every client,
   confidential ones included, and so is `state`. A code is bound to its
   challenge, and an exchange must present the matching `code_verifier`. The
-  seeded clients are confidential, so they still authenticate with their
-  secrets when they exchange a code.
+  two seeded confidential clients authenticate with their secrets. The seeded
+  public client exchanges its code using PKCE without a client secret.
 - **Refresh:** every refresh rotates the refresh token. Presenting a token
   that rotation already replaced revokes the whole rotation family, so a
   stolen refresh token and the legitimate client cannot both keep refreshing.
@@ -199,9 +200,10 @@ authorization.
   [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009)) and **introspection**
   (`POST /oauth/introspect`, [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662))
   are new, and so is the metadata document at
-  `/.well-known/oauth-authorization-server`. A client can revoke only its own
-  tokens, and introspection answers only a confidential client asking about a
-  token issued to it; anyone else gets `{"active":false}`.
+  `/.well-known/oauth-authorization-server`. A client can revoke its own
+  tokens. Introspection returns details to an authenticated confidential client
+  asking about its own token. Other authenticated callers get an inactive
+  result. Invalid client authentication fails before this policy runs.
 - **The token endpoint answers 401 `invalid_client`** for a code or refresh
   token issued to another client. Step 0 answered 400 `invalid_grant`, which
   is what RFC 6749 §5.2 specifies; this is filed as
@@ -218,10 +220,9 @@ but refuses a code exchange that carries a `code_verifier` with
 1. Before the cutover, every client sends `state` (step 0 already requires
    it) and an S256 `code_challenge` on `/oauth/authorize`, keeping the
    verifier. It does not send the verifier yet.
-2. At the cutover, clients start sending `code_verifier` with the code. Either
-   deploy that change together with the switch, or have each client retry an
-   exchange refused with `invalid_grant` once without the verifier, and drop
-   the retry after the cutover.
+2. Coordinate the client and server cutover. When step 1 starts, send the
+   stored verifier with each code exchange. If a sign-in crosses the switch
+   and the exchange fails, start a fresh sign-in.
 3. Stop step 0 and start step 1, with `ISSUER` set to the site's origin and
    `SESSION_SECRET` to a long random value.
 4. Users sign in again the next time a client asks them to. A sign-in in
@@ -251,7 +252,7 @@ methods live on `AuthorizationCodeService`, which extends
 | `saveAuthorizationCode(code, client, user)` | `AuthorizationCodeServiceInterface.save(authorizationCode)` | Also stores the PKCE challenge and method, which step 0's model dropped. |
 | `getAuthorizationCode(authorizationCode)` | `get(code)` | |
 | `revokeAuthorizationCode(code)` | `revoke(code)`, or `exchangeCode` on the token service | It must answer `true` only for the call that removed a live code. |
-| `validateScope(user, client, scope)` | `acceptedScope(client, user, scope)` | Same job: refuse a scope outside `read` and `write`, and give a request without one `read`. The arguments come in a different order, and the scope is a `BasicScope`, not the array of strings 5.x passes. |
+| `validateScope(user, client, scope)` | `acceptedScope(client, user, scope)` | Both restrict scopes to `read` and `write`. An omitted scope fails at step 0 and defaults to `read` at step 1. The argument order and scope representation also change. |
 | `verifyScope(accessToken, scope)` | `protect(requiredScope)` or `requireScope(scope)` | Scope is checked in middleware, not in the store. `/protected` still requires none. |
 | `generateAccessToken`, `generateRefreshToken`, `generateAuthorizationCode` | `generateAccessToken`, `generateRefreshToken`, `generateCode` | Kept, so tokens and codes have step 0's hex format. |
 | — | `revokeCode(code, client, codeVerifierHash)` | New. When a spent code is presented again, it revokes what the code issued, and every rotation of it ([RFC 6819 §4.4.1.1](https://www.rfc-editor.org/rfc/rfc6819#section-4.4.1.1)). It does so only for the client the code was issued to. |
@@ -259,8 +260,7 @@ methods live on `AuthorizationCodeService`, which extends
 
 ### Protocol changes the behaviour tests record
 
-The step-0 tests still run, and each one changed only where the protocol
-changed on purpose:
+Step 1 adapts the behaviour suite to the replacement server. The table lists the changed expectations.
 
 | Test | Change | Why |
 | --- | --- | --- |
@@ -345,11 +345,11 @@ sign in as `alice` / `alice-password`, and allow access. The browser lands on
 the callback URL with a `code`; nothing needs to listen there. The challenge
 is the S256 digest of the verifier below; a real client makes a new verifier
 for every request. Exchange the code, with its verifier, within five
-minutes:
+minutes. Set the shell variable `CODE` to the code from that callback.
 
 ```sh
 curl -u example-client:example-secret \
-  -d grant_type=authorization_code -d code=<code> \
+  -d grant_type=authorization_code --data-urlencode "code=$CODE" \
   -d redirect_uri=http://localhost:3000/callback \
   -d code_verifier=g1jRBkBesgn9WYlP-TmBFqB7AwiHTjtIpvuxpfWWWfQ \
   http://localhost:8080/oauth/token
@@ -433,6 +433,7 @@ CI only.
 ```sh
 npm ci
 cp .env.example .env
+# Replace the SESSION_SECRET placeholder in .env with a fresh random value before npm start.
 npx udibo-oauth2 idp dev --config idp.json   # in one terminal: http://127.0.0.1:9000
 npm start                                    # in another: http://127.0.0.1:8080
 ```
@@ -467,10 +468,9 @@ endpoints, so each of them moves to the provider:
 - **Registration.** Each client is registered at the provider with the
   redirect URIs it had. `idp.json` does this for the local provider, under the
   same ids and secrets, so you can try a client unchanged apart from its
-  endpoints. On a Udibo tenant, register each one in the dashboard; it gets a
-  new client id and secret there, and nothing imports step 1's. Client
-  secrets are configuration, not data to migrate: hand each client its new
-  ones the way you handed it the old.
+  endpoints. On a Udibo tenant, register each client again. Give each client
+  its new ID. Provision a new secret only for a confidential client. The
+  public client uses its new ID and PKCE.
 - **The request.** Unchanged from step 1: PKCE (S256) and `state` on every
   authorization request, and the scope it asked for before. The provider's
   tokens for these clients are JWTs for this API's audience, so `/protected`
@@ -612,11 +612,7 @@ New at step 2:
 
 ## Step 3: import the users and move the clients
 
-Step 3 moves what the step-1 server still holds. Its users go to Udibo with
-their passwords, as bcrypt hashes. Its clients get new registrations at Udibo,
-because Udibo does not import existing client ids or secrets. The app's code
-does not change: step 2 already signs users in through Udibo. The step adds
-one command, which exports the users.
+Step 3 adds a command that exports the source users as bcrypt import records. The customer and Udibo coordinate the hosted import. Register each destination client separately. The app continues to use the issuer configured at step 2.
 
 Everything step 1 knew about users came from `seed.js`: its store was in
 memory and loaded the seed at start. So `seed.js` is the users table here,
@@ -649,26 +645,23 @@ The order matters, and each part below follows it:
   page would read such a username as an email address or a phone number, or
   could not hold it. Give those users a new username first.
 
-  This lists every username the import would refuse or collapse:
+  Use this preflight to find common problems in the local seed. Check for existing destination usernames separately using the import report.
 
   ```sh
   node -e '
   const { users } = require("./seed");
   const seen = new Map();
   for (const { username } of users) {
-    const key = username.trim();
-    const digits = username.replace(/[^0-9]/g, "").length;
-    if (username.includes("@") || username.length > 50 ||
-        (/^\+?[0-9\s().-]+$/.test(username) && digits >= 7)) console.log("refused:", username);
+    const key = typeof username === "string" ? username.trim() : "";
+    const digits = key.replace(/[^0-9]/g, "").length;
+    if (!key || key.includes("@") || key.length > 50 ||
+        (/^\+?[0-9\s().-]+$/.test(key) && digits >= 7)) console.log("review:", username);
     if (seen.has(key)) console.log("duplicate:", username);
     seen.set(key, true);
   }'
   ```
 
-- **The users must stop changing.** Step 1 has no sign-up and no password
-  change, so its users change only when you edit `seed.js`. If your app lets
-  users sign up or change their password, stop that before the export, or
-  plan a second export for the users who changed.
+- **Freeze account changes** from export through cutover, or agree how to reconcile them with the operator. A later import can add new accounts. It skips an existing username, so re-exporting a changed password will not update that account.
 
 ### Export the users
 
@@ -698,9 +691,7 @@ many users, expect the export to take a while at the default. bcrypt reads only 
 72 bytes of a password; a longer password still verifies, on those 72 bytes.
 The export says how many passwords that applies to, without naming them.
 
-The export carries no `id`. Udibo gives each imported user an id of its own,
-which is the `sub` of their tokens. If your data refers to users by the old
-`id` (`user-alice` here), map it by username.
+The export omits the source user ID. Keep a separate source-ID mapping and reconcile each import outcome. Verify the destination subject before transferring app data. A matching username alone cannot establish that an existing destination account belongs to the same person.
 
 ### The file is a credential
 
@@ -739,7 +730,7 @@ Importing the same file again imports no one: every user is skipped as a
 duplicate, and a user who has already signed in keeps their upgraded
 password.
 
-What a user experiences:
+For a newly imported username with a supported bcrypt hash, verify the following at the destination. The manual rehearsal below records the outcome for the seeded accounts.
 
 - They sign in at your tenant's sign-in page with the **same username and
   password** they used before. The page asks for an email or username; they
@@ -756,8 +747,7 @@ What a user experiences:
 
 ### Verify the import
 
-- The import report's imported count matches the number of lines in the
-  file (`wc -l users.ndjson`), and it lists no errors you have not explained.
+- Reconcile the number of input records with the imported, skipped and refused counts. Review each skip or refusal and verify the destination account before assigning any existing app data.
 - Imported users sign in with their existing passwords. Try it with a
   synthetic user in a test tenant before your production tenant.
 
@@ -765,12 +755,9 @@ Then delete the file.
 
 #### Verified against Udibo
 
-This run used a **local Udibo development server**, not Udibo's hosted
-service, on 2026-11-06. It ran Udibo's import tool directly instead of
-sending the file, so it shows what the import does, not the hand-off.
+On 2026-11-06 we ran the import tool directly on a local Udibo development server. The run below records what happened to two synthetic users. Hosted hand-off and first sign-in after a hosted import need a separate rehearsal.
 
-- **Versions:** Udibo at commit `930650943`; this app at step 3 with
-  `@udibo/oauth2` 0.46.0; Node.js 26.12.1.
+- **Versions:** the app used `@udibo/oauth2` 0.46.0 and Node.js 26.12.1.
 - **Tenant:** a new tenant with this app registered as a confidential
   Development application with the authorization code grant, JWT access
   tokens for the audience `http://127.0.0.1:8080` and the callback
@@ -803,20 +790,14 @@ sending the file, so it shows what the import does, not the hand-off.
 
 ### Move the clients
 
-Udibo does not import client ids or secrets, so every client of the step-1
-server gets a new registration, with a new id and secret. What each client
-changes is in [What step 1's clients see](#what-step-1s-clients-see): its
-endpoints, from the provider's discovery document; its id and secret; and the
-issuer its `iss` check expects. Its requests stay as they were.
+Each client needs a new registration. Use the destination’s discovery document for endpoints, configure the new issuer and client ID, and provision a secret only for confidential clients. Keep the public client secretless and use S256 PKCE. See [What step 1’s clients see](#what-step-1s-clients-see).
 
 1. **Register each client at Udibo.** Give each the grants it uses at step 1,
    the authorization code grant and refresh tokens, with its redirect URIs
    registered exactly. Choose JWT access tokens with your API's audience, as
    in [Point it at a Udibo tenant](#point-it-at-a-udibo-tenant), and
    third-party unless you build the client yourself.
-2. **Move the clients together, when you stop the step-1 server.** Give each
-   client its new issuer, id and secret, and deploy them with the switch.
-   Their users sign in again, at Udibo.
+2. **Move the clients together when the step-1 server stops.** Deploy their new settings at the switch. Users sign in again at Udibo. Stopping the old process invalidates the tokens it stored in memory.
 
 Why together, where the `oauth2-server` 3.x example moves its clients one at a
 time: there, the step-1 server keeps its tokens in PostgreSQL, so an API can
@@ -843,9 +824,7 @@ An installed client, such as a mobile or desktop app, has moved only when its
 users have updated; older copies keep calling the step-1 server, so a
 side-by-side window lasts until they have. During one:
 
-- **The same person has two ids.** A step-1 token names the user by the old
-  id from `seed.js` (`user-alice`); a Udibo token names them by their new
-  `sub`. Map them by username wherever your API stores data per user.
+- **The same person has two IDs.** Use the verified mapping from the source user ID to the destination `sub` when reading existing app data.
 - **Scopes differ.** Step 1 grants `read` and `write` and gives a request
   with no scope `read`; Udibo grants the scopes you configure. An API that
   checks scopes must accept each server's.
@@ -963,12 +942,14 @@ missing and passes without running the tests.
 
 ## Tested with
 
-| Step | Node.js | Last run |
+| Step | Node.js | Recorded step run |
 | --- | --- | --- |
 | `step-0-upstream` | 22 and 24 (CI), 26 (local) | 2026-11-05 |
 | `step-1-udibo-package` | 22 and 24 (CI), 26 (local) | 2026-11-05 |
 | `step-2-udibo-idp` | 22 and 24 (CI), 26 (local), against the local identity provider | 2026-11-06 |
 | `step-3-user-import` | 22 and 24 (CI), 26 (local), against the local identity provider; 26 against a local Udibo development server | 2026-11-06 |
+
+[Main CI](https://github.com/udibo/migrate-from-node-oauth2-server/actions/runs/46569069906) at `e0c72e2` exported both users from the in-memory example’s seed on Node 22 and 24. The [November 30 hosted-tenant run](https://github.com/udibo/migrate-from-node-oauth2-server/actions/runs/46492543588) exercised the configured development tenant (43 passed, 3 skipped). The November 6 import and password upgrade above were verified by hand on a local development server.
 
 ## The upstream example's README
 
