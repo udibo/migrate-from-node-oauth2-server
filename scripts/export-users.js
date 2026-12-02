@@ -6,6 +6,12 @@
  * treat it as a credential, and delete it once the import is verified.
  *
  *   npm run export:users -- <file> [--cost=10|11|12] [--from=<module>]
+ *   npm run export:users -- <file> --remote-password [--from=<module>]
+ *
+ * With `--remote-password` (step 4) each record carries
+ * `{ "username", "remotePassword": { "subject", "login" } }` instead, naming
+ * the user by their `id`, and no hash: Udibo checks the password against
+ * `npm run password-check` at the user's first sign-in.
  *
  * `--from` names the module that holds the users (`seed.js` by default); it
  * must export `{ users: [{ username, password }] }`. The records go to
@@ -26,7 +32,7 @@ const DEFAULT_COST = MAX_COST;
 const FILE_MODE = 0o600;
 const SIGNAL_EXIT_CODES = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
 const DEFAULT_SOURCE = path.join(__dirname, "..", "seed.js");
-const USAGE = `Usage: npm run export:users -- <file> [--cost=${MIN_COST}..${MAX_COST}] [--from=<module>]`;
+const USAGE = `Usage: npm run export:users -- <file> [--cost=${MIN_COST}..${MAX_COST} | --remote-password] [--from=<module>]`;
 
 function checkCost(cost) {
   if (!Number.isInteger(cost) || cost < MIN_COST || cost > MAX_COST) {
@@ -43,15 +49,25 @@ function refuseExisting(file) {
   }
 }
 
+function remotePasswordRecord(user) {
+  if (typeof user.id !== "string" || user.id === "") {
+    throw new TypeError(`The user ${JSON.stringify(user.username)} has no id to name it by`);
+  }
+  return { username: user.username, remotePassword: { subject: user.id, login: user.username } };
+}
+
 /**
- * Exports `users` (`{ username, password }` each, any iterable) to a new file
- * at `file`, writing `<file>.partial` and moving it into place once complete.
- * Resolves with `{ count, truncated }`: the users written, and how many of
- * their passwords are longer than the 72 bytes bcrypt reads. Rejects, leaving
- * neither file, when the export fails or `options.signal` aborts.
+ * Exports `users` (`{ id, username, password }` each, any iterable) to a new
+ * file at `file`, writing `<file>.partial` and moving it into place once
+ * complete. Resolves with `{ count, truncated }`: the users written, and how
+ * many of their passwords are longer than the 72 bytes bcrypt reads. Rejects,
+ * leaving neither file, when the export fails or `options.signal` aborts.
+ * `options.remotePassword` writes step 4's `remotePassword` records instead
+ * of bcrypt hashes, and then counts nothing as truncated.
  */
 async function exportUsers(users, file, options = {}) {
-  const cost = checkCost(options.cost === undefined ? DEFAULT_COST : options.cost);
+  const remotePassword = Boolean(options.remotePassword);
+  const cost = remotePassword ? undefined : checkCost(options.cost === undefined ? DEFAULT_COST : options.cost);
   const { signal } = options;
   const partial = `${file}.partial`;
 
@@ -64,10 +80,12 @@ async function exportUsers(users, file, options = {}) {
     fs.fchmodSync(fd, FILE_MODE);
     for (const user of users) {
       signal?.throwIfAborted();
-      const record = { username: user.username, legacyCredential: await bcrypt.hash(user.password, cost) };
+      const record = remotePassword
+        ? remotePasswordRecord(user)
+        : { username: user.username, legacyCredential: await bcrypt.hash(user.password, cost) };
       fs.writeSync(fd, JSON.stringify(record) + "\n");
       count += 1;
-      if (bcrypt.truncates(user.password)) {
+      if (!remotePassword && bcrypt.truncates(user.password)) {
         truncated += 1;
       }
     }
@@ -90,6 +108,7 @@ function parseArguments(args) {
   let file;
   let cost;
   let from = DEFAULT_SOURCE;
+  let remotePassword = false;
 
   for (const arg of args) {
     const costMatch = /^--cost=(.*)$/.exec(arg);
@@ -98,6 +117,8 @@ function parseArguments(args) {
       cost = Number(costMatch[1]);
     } else if (fromMatch) {
       from = path.resolve(fromMatch[1]);
+    } else if (arg === "--remote-password") {
+      remotePassword = true;
     } else if (arg.startsWith("-") || file !== undefined) {
       throw new TypeError(USAGE);
     } else {
@@ -105,8 +126,11 @@ function parseArguments(args) {
     }
   }
 
-  if (!file) {
+  if (!file || (remotePassword && cost !== undefined)) {
     throw new TypeError(USAGE);
+  }
+  if (remotePassword) {
+    return { file, from, remotePassword };
   }
   return { file, from, cost: cost === undefined ? DEFAULT_COST : checkCost(cost) };
 }
@@ -141,8 +165,14 @@ async function main(args) {
   try {
     const { count, truncated } = await exportUsers(loadUsers(options.from), options.file, {
       cost: options.cost,
+      remotePassword: options.remotePassword,
       signal: controller.signal,
     });
+    if (options.remotePassword) {
+      console.error(`Exported ${count} users to ${options.file} (each with a remotePassword, mode 0600).`);
+      console.error("The file holds no password or hash. Delete it once the import is verified.");
+      return 0;
+    }
     console.error(`Exported ${count} users to ${options.file} (bcrypt cost ${options.cost}, mode 0600).`);
     if (truncated > 0) {
       console.error(`${truncated} of the passwords are longer than 72 bytes; bcrypt checks only their first 72.`);
