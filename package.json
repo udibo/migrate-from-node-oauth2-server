@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env index.js",
     "test": "node --test --test-concurrency=1 \"test/*.test.js\"",
-    "export:users": "node scripts/export-users.js"
+    "export:users": "node scripts/export-users.js",
+    "password-check": "node --env-file-if-exists=.env password-check.js"
   },
   "dependencies": {
     "@udibo/oauth2": "0.46.0",
