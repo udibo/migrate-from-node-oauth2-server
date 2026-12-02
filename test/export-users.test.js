@@ -246,3 +246,40 @@ for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]
     }
   });
 }
+
+test("with --remote-password, names each user by their id and writes no password or hash", () => {
+  const file = path.join(directory, "remote-password.ndjson");
+  const result = run([file, "--remote-password"]);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "");
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(readRecords(file), seed.users.map((user) => ({
+    username: user.username,
+    remotePassword: { subject: user.id, login: user.username },
+  })));
+  const contents = fs.readFileSync(file, "utf8");
+  assert.equal(contents.includes("legacyCredential"), false);
+  for (const user of seed.users) {
+    assert.equal(contents.includes(user.password), false, `${user.username}'s password is in the file`);
+    assert.equal(result.stderr.includes(user.password), false, `${user.username}'s password is on stderr`);
+  }
+});
+
+test("with --remote-password, refuses a user with no id and leaves no file", async () => {
+  const file = path.join(directory, "remote-password-no-id.ndjson");
+  const users = [{ id: "user-first", username: "first", password: "first-password" }, { username: "second", password: "second-password" }];
+
+  await assert.rejects(exporter.exportUsers(users, file, { remotePassword: true }), /"second" has no id/);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(fs.existsSync(`${file}.partial`), false);
+});
+
+test("refuses --remote-password together with a bcrypt cost", () => {
+  const file = path.join(directory, "remote-password-cost.ndjson");
+  const result = run([file, "--remote-password", "--cost=10"]);
+
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /--remote-password/);
+  assert.equal(fs.existsSync(file), false);
+});
