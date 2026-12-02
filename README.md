@@ -6,7 +6,7 @@ which runs [`@node-oauth/oauth2-server`](https://github.com/node-oauth/node-oaut
 5.x through
 [`@node-oauth/express-oauth-server`](https://github.com/node-oauth/express-oauth-server)
 4.x, and moves it to [`@udibo/oauth2`](https://github.com/udibo/oauth2) and
-then to Udibo's hosted identity service, one tagged step at a time. Each step
+then to [Udibo's hosted identity service](https://www.udibo.com/), one tagged step at a time. Each step
 is a commit range you can read on its own; compare two tags to see exactly what
 that step changes.
 
