@@ -91,8 +91,11 @@ async function handleMigrationRequest(request, secret, checkPassword, now = Date
   if (message.type === "ping") {
     return Response.json({ id: message.id });
   }
-  if (message.type !== "password.verify" || typeof message.subject !== "string" || typeof message.password !== "string") {
+  if (message.type !== "password.verify" || typeof message.password !== "string") {
     return new Response(null, { status: 400 });
+  }
+  if (typeof message.subject !== "string") {
+    return Response.json({ id: message.id, result: "no_match" });
   }
 
   const matched = await checkPassword(message.subject, message.password);
@@ -144,7 +147,8 @@ function createFailureLimit({ maxFailures = MAX_FAILURES, windowMs = FAILURE_WIN
 /**
  * Returns the `checkPassword(subject, password)` the handler calls: it finds
  * the user whose `id` is `subject` in `users` and compares the password,
- * refusing a subject that `limit` has locked.
+ * refusing a subject that `limit` has locked. Only failures for a subject
+ * that names a user count.
  */
 function createPasswordCheck(users, limit) {
   const byId = new Map(users.map((user) => [user.id, user]));
@@ -159,7 +163,7 @@ function createPasswordCheck(users, limit) {
     const matched = crypto.timingSafeEqual(stored, digest(password)) && user !== undefined;
     if (matched) {
       limit.clear(subject);
-    } else {
+    } else if (user !== undefined) {
       limit.fail(subject);
     }
     return matched;
@@ -192,8 +196,7 @@ function readBody(req) {
  */
 function createListener(secret, checkPassword) {
   return async (req, res) => {
-    const { pathname } = new URL(req.url, "http://local.invalid");
-    if (pathname !== PATH) {
+    if (req.url.split("?")[0] !== PATH) {
       res.writeHead(404).end();
       return;
     }
