@@ -980,7 +980,7 @@ missing and passes without running the tests.
 | `step-0-upstream` | 22, 24 and 26 (local) | 2026-11-05 |
 | `step-1-udibo-package` | 22, 24 and 26 (local) | 2026-12-05 |
 | `step-2-udibo-idp` | 22, 24 and 26 (local), against the local identity provider | 2026-12-05 |
-| `step-3-user-import` | 22, 24 and 26 (local), against the local identity provider; 26 against a local Udibo development server | 2026-11-06 |
+| `step-3-user-import` | 22, 24 and 26 (local), against the local identity provider; 26 against a local Udibo development server on 2026-11-06, with `@udibo/oauth2` 0.46.0 | 2026-12-05 |
 
 ## The upstream example's README
 
