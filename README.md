@@ -521,11 +521,9 @@ keeps its client secret in its own secret store.
 
 `POST /logout` ends the app's session. When the provider advertises an
 `end_session_endpoint`, the app then sends the browser there with an
-`id_token_hint`, so the provider's session ends too. The local identity
-provider does not advertise one
-([udibo/oauth2#177](https://github.com/udibo/oauth2/issues/177)), so after
-signing out there, the next sign-in completes without asking for the password
-again. Sign-out takes a `POST`: a link or an image on another page cannot sign
+`id_token_hint`, so the provider's session ends too, and the next sign-in
+asks for the password again. The local identity provider advertises one.
+Sign-out takes a `POST`: a link or an image on another page cannot sign
 a user out, and the `SameSite=Lax` session cookie is not sent with a
 cross-site `POST`.
 
@@ -677,7 +675,7 @@ missing and passes without running the tests.
 | --- | --- | --- |
 | `step-0-upstream` | 22, 24 and 26 (local) | 2026-11-05 |
 | `step-1-udibo-package` | 22, 24 and 26 (local) | 2026-12-05 |
-| `step-2-udibo-idp` | 22, 24 and 26 (local), against the local identity provider | 2026-11-06 |
+| `step-2-udibo-idp` | 22, 24 and 26 (local), against the local identity provider | 2026-12-05 |
 
 ## The upstream example's README
 
