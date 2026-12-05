@@ -122,7 +122,7 @@ and `@node-oauth/oauth2-server` with
 
 The app stays CommonJS. It loads the package, which is ESM only, with
 `require()`, and that is why it needs Node.js 22.12 or later. Step 1 pins
-`@udibo/oauth2` 0.46.0 and every other dependency to an exact version.
+`@udibo/oauth2` 0.99.2 and every other dependency to an exact version.
 
 ### Grants
 
@@ -181,7 +181,7 @@ authorization.
   URI, an authorization error redirects to it with `error`, `state` and `iss`
   ([RFC 9207](https://www.rfc-editor.org/rfc/rfc9207)), as RFC 6749 §4.1.2.1
   specifies. An unknown client or an unregistered redirect URI is still
-  answered on this server, with 401 `invalid_client` or
+  answered on this server, with 401 `invalid_client` or 400
   `unauthorized_client`, and never redirected.
 - **`prompt=login`, `prompt=consent` and `max_age` are honoured**, since
   every approval takes the password and the consent. `prompt=none` answers
@@ -202,10 +202,9 @@ authorization.
   `/.well-known/oauth-authorization-server`. A client can revoke only its own
   tokens, and introspection answers only a confidential client asking about a
   token issued to it; anyone else gets `{"active":false}`.
-- **The token endpoint answers 401 `invalid_client`** for a code or refresh
-  token issued to another client. Step 0 answered 400 `invalid_grant`, which
-  is what RFC 6749 §5.2 specifies; this is filed as
-  [udibo/oauth2#179](https://github.com/udibo/oauth2/issues/179).
+- **A code or refresh token issued to another client is refused with 400
+  `invalid_grant`**, as RFC 6749 §5.2 specifies and step 0 answered, and the
+  code is spent.
 
 ### The cutover
 
@@ -233,11 +232,20 @@ the tokens step 1 issued are lost the same way.
 
 ### From the `@node-oauth/oauth2-server` model to `@udibo/oauth2`
 
-Each method of step 0's model, and what does its job in step 1. The token
-methods live on `TokenService`, which extends `AbstractTokenService`. The code
-methods live on `AuthorizationCodeService`, which extends
-`AbstractAuthorizationCodeService`. The client methods live on
-`ClientService`, which implements `ClientServiceInterface`.
+Each method of step 0's model, and what does its job in step 1. The package
+splits the old model by job, and `index.js` hands each piece to the server's
+`resolve`:
+
+- `TokenStore` stores and revokes tokens. It implements `TokenStore`, with
+  `AuthorizationCodeTokenStore` for the code grant and `RefreshTokenStore`
+  for refresh.
+- `tokenPolicy()` decides each token's scope and lifetimes, spreading the
+  package's `defaultTokenPolicy`.
+- `tokenGenerator()` mints the token strings.
+- `AuthorizationCodeService` stores codes and implements
+  `AuthorizationCodeServiceInterface`, taking its expiry from
+  `authorizationCodeServiceDefaults`.
+- `ClientService` implements `ClientServiceInterface`.
 
 | `@node-oauth/oauth2-server` 5.x model method | `@udibo/oauth2` equivalent | Notes |
 | --- | --- | --- |
@@ -245,17 +253,19 @@ methods live on `AuthorizationCodeService`, which extends
 | `getClient(clientId, clientSecret)` | `ClientServiceInterface.get(id)` and `getAuthenticated(id, secret)` | One method became two: `get` looks up a client with no credential, as `/authorize` does. `getAuthenticated` checks one: a confidential client only with its correct secret, compared in constant time, and a public client only when it presents none. |
 | `getUser(username, password)` | No equivalent | Only the password grant calls it. The authorization form uses `UserService.getAuthenticated`, and `authenticateUser` uses its `get(id)`. |
 | `getUserFromClient(client)` | `ClientServiceInterface.getUser(client)` | Only client credentials calls it, which step 1 does not offer. It returns the user a client acts for, if any; the seeded clients have none. |
-| `saveToken(token, client, user)` | `save(token)`, `exchangeCode(code, token)`, `rotate(current, next)` | The code grant calls `exchangeCode`, which claims the code and stores the token in one step. The refresh grant calls `rotate`. `save` stores any other first issuance. |
+| `saveToken(token, client, user)` | `save(token)`, `saveRefreshToken(token)`, `exchangeCode(code, authorizationCode, token)`, `rotate(current, next)` | The code grant calls `exchangeCode`, which claims the code and stores the token in one step, answering `exchanged`, or `claimed` when the code was already spent. The refresh grant calls `rotate`. `save` and `saveRefreshToken` store any other first issuance, without and with a refresh token. |
 | `getRefreshToken(refreshToken)` | `getRefreshToken(refreshToken)` | Returns live tokens only, with `familyId`. Revoked and rotated-out tokens come from `getRevokedRefreshToken`. |
-| `revokeToken(token)` | `rotate(current, next)` for a refresh, and `revoke(token, hint)` for revocation | `oauth2-server` called `revokeToken` to spend the old refresh token before saving the new one, and step 0's deleted only the access token. `rotate` spends the old pair and stores the new one in one step, holding a lock on the rotation family. `revoke` serves `POST /oauth/revoke`, which `oauth2-server` 5.x does not have. |
+| `revokeToken(token)` | `rotate(current, next)` for a refresh, and `revoke(value, tokenType)` for revocation | `oauth2-server` called `revokeToken` to spend the old refresh token before saving the new one, and step 0's deleted only the access token. `rotate` spends the old pair and stores the new one in one step, holding a lock on the rotation family. `revoke` serves `POST /oauth/revoke`, which `oauth2-server` 5.x does not have. |
 | `saveAuthorizationCode(code, client, user)` | `AuthorizationCodeServiceInterface.save(authorizationCode)` | Also stores the PKCE challenge and method, which step 0's model dropped. |
 | `getAuthorizationCode(authorizationCode)` | `get(code)` | |
 | `revokeAuthorizationCode(code)` | `revoke(code)`, or `exchangeCode` on the token service | It must answer `true` only for the call that removed a live code. |
-| `validateScope(user, client, scope)` | `acceptedScope(client, user, scope)` | Same job: refuse a scope outside `read` and `write`, and give a request without one `read`. The arguments come in a different order, and the scope is a `BasicScope`, not the array of strings 5.x passes. |
+| `validateScope(user, client, scope)` | `tokenPolicy().acceptedScope(client, user, scope)` | Same job: refuse a scope outside `read` and `write`, and give a request without one `read`. It answers a decision, `{ kind: "accept" }`, `{ kind: "grant", scope }` or `{ kind: "reject" }`. The arguments come in a different order, and the scope is a `BasicScope`, not the array of strings 5.x passes. |
 | `verifyScope(accessToken, scope)` | `protect(requiredScope)` or `requireScope(scope)` | Scope is checked in middleware, not in the store. `/protected` still requires none. |
-| `generateAccessToken`, `generateRefreshToken`, `generateAuthorizationCode` | `generateAccessToken`, `generateRefreshToken`, `generateCode` | Kept, so tokens and codes have step 0's hex format. |
+| `generateAccessToken`, `generateRefreshToken`, `generateAuthorizationCode` | `tokenGenerator()`'s `generateAccessToken` and `generateRefreshToken`, and `AuthorizationCodeService.generateCode` | Kept, so tokens and codes have step 0's hex format. |
 | — | `revokeCode(code, client, codeVerifierHash)` | New. When a spent code is presented again, it revokes what the code issued, and every rotation of it ([RFC 6819 §4.4.1.1](https://www.rfc-editor.org/rfc/rfc6819#section-4.4.1.1)). It does so only for the client the code was issued to. |
 | — | `getRevokedRefreshToken(refreshToken)` and `revokeFamily(familyId)` | New. Together they turn on refresh-token reuse detection. |
+| — | `revokeByUser(userId)` | New. Ends every token issued to a user, for a password reset or a compromised account. |
+| — | `hasLiveRefreshToken(familyId)` and `isWithinReplayGrace(tombstone, seconds)` | New. They answer the refresh grant's optional replay grace, which step 1 leaves off. |
 
 ### Protocol changes the behaviour tests record
 
@@ -271,15 +281,14 @@ changed on purpose:
 | Redirects to the client with a code and its state | Also checks the callback's `iss`. | RFC 9207 issuer identification. |
 | Issues no code when the user denies access | Redirects to the client with `error=access_denied` instead of answering 403. | RFC 6749 §4.1.2.1. |
 | Refuses a request without state; a scope outside read and write; a response type other than code | Redirect to the client with the error instead of answering 400. | Same. |
-| Refuses an unregistered or another client's redirect URI; an unknown client | 401 `unauthorized_client` or `invalid_client` instead of 400 `invalid_client`. Still not redirected. | The package's error codes. |
+| Refuses an unregistered or another client's redirect URI; an unknown client | 400 `unauthorized_client` or 401 `invalid_client` instead of 400 `invalid_client`. Still not redirected. | The package's error codes. |
 | Fails a request without a scope as a server error | Now grants `read`. | A default scope. |
 | Refuses a code exchanged with a different redirect URI, or without one | `invalid_grant` instead of `invalid_request`. | RFC 6749 §5.2. |
-| Refuses a code exchanged by another client | 401 `invalid_client` instead of 400 `invalid_grant`, and the code is spent. | The package's behaviour, filed as udibo/oauth2#179. |
+| Refuses a code exchanged by another client | The code is now spent. | A failed exchange spends the code. |
 | Refuses a client that sends no secret | 401 instead of 400. | A confidential client failed to authenticate. |
 | Refuses the password and client credentials grants | `unsupported_grant_type` instead of `unauthorized_client`. | The server offers neither. |
 | Does not bind a code to its challenge; refuses the matching verifier | Replaced by tests that PKCE is required and binds the code. | The PKCE advisory step 0 kept is fixed. |
 | Refuses a refresh that asks for more scope, and spends the refresh token | The refresh token still works afterwards. | Refusal no longer spends it. |
-| Refuses a refresh token presented by another client | 401 `invalid_client` instead of 400 `invalid_grant`. | udibo/oauth2#179. |
 
 The tests added in step 1 cover the form's request id and session, a query
 split to show one client and grant another, `prompt` and `max_age`, the
@@ -382,7 +391,7 @@ exchanges. Neither needs a database or network service.
 | Step | Node.js | Last run |
 | --- | --- | --- |
 | `step-0-upstream` | 22, 24 and 26 (local) | 2026-11-05 |
-| `step-1-udibo-package` | 22, 24 and 26 (local) | 2026-11-05 |
+| `step-1-udibo-package` | 22, 24 and 26 (local) | 2026-12-05 |
 
 ## The upstream example's README
 

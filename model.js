@@ -1,8 +1,8 @@
 const crypto = require("crypto");
 const { BasicScope } = require("@udibo/oauth2/server");
 const {
-  AbstractAuthorizationCodeService,
-  AbstractTokenService,
+  authorizationCodeServiceDefaults,
+  defaultTokenPolicy,
 } = require("@udibo/oauth2/server/authorization");
 
 const enabledScopes = ["read", "write"];
@@ -83,26 +83,35 @@ class UserService {
   }
 }
 
-class TokenService extends AbstractTokenService {
-  constructor(db, options) {
-    super(options);
+/**
+ * Which scope a token gets and when it expires. A request without a scope
+ * gets `read`, as the old model's `validateScope` gave it; a scope outside
+ * read and write is refused.
+ */
+function tokenPolicy(lifetimes) {
+  return {
+    ...defaultTokenPolicy(lifetimes),
+    async acceptedScope(client, user, scope) {
+      const requested = scope ? scope.toString().split(" ").filter(Boolean) : [];
+      if (requested.length === 0) {
+        return user ? { kind: "grant", scope: new BasicScope(defaultScope) } : { kind: "accept" };
+      }
+      return requested.every((s) => enabledScopes.includes(s)) ? { kind: "accept" } : { kind: "reject" };
+    },
+  };
+}
+
+function tokenGenerator() {
+  return {
+    generateAccessToken: async () => crypto.randomBytes(32).toString("hex"),
+    generateRefreshToken: async () => crypto.randomBytes(32).toString("hex"),
+  };
+}
+
+class TokenStore {
+  constructor(db) {
     this.db = db;
-  }
-
-  async acceptedScope(client, user, scope) {
-    const requested = scope ? scope.toString().split(" ").filter(Boolean) : [];
-    if (requested.length === 0) {
-      return user ? new BasicScope(defaultScope) : scope;
-    }
-    return requested.every((s) => enabledScopes.includes(s)) ? scope : false;
-  }
-
-  async generateAccessToken() {
-    return crypto.randomBytes(32).toString("hex");
-  }
-
-  async generateRefreshToken() {
-    return crypto.randomBytes(32).toString("hex");
+    this.revokedFamilies = new Set();
   }
 
   async getToken(accessToken) {
@@ -119,22 +128,31 @@ class TokenService extends AbstractTokenService {
   }
 
   async save(token) {
+    if (typeof token.refreshToken === "string") {
+      throw new TypeError("save takes no refresh token; use saveRefreshToken");
+    }
     this.db.saveToken(token);
     return token;
   }
 
-  async revoke(token, hint) {
-    if (typeof token !== "string") {
-      return this.revokeRecord(
-        token.refreshToken
-          ? this.db.findTokenByRefreshToken(token.refreshToken)
-          : this.db.findTokenByAccessToken(token.accessToken)
-      );
+  async saveRefreshToken(token) {
+    this.store(token);
+    return token;
+  }
+
+  store(token) {
+    const record = this.db.saveToken(token);
+    if (token.familyId && this.revokedFamilies.has(token.familyId)) {
+      record.revokedAt = new Date();
     }
-    const lookups = hint === "refresh_token"
-      ? [this.db.findTokenByRefreshToken(token), this.db.findTokenByAccessToken(token)]
-      : [this.db.findTokenByAccessToken(token), this.db.findTokenByRefreshToken(token)];
-    return this.revokeRecord(lookups.find(live));
+    return record;
+  }
+
+  async revoke(value, tokenType) {
+    const record = tokenType === "refresh_token"
+      ? this.db.findTokenByRefreshToken(value)
+      : this.db.findTokenByAccessToken(value);
+    return this.revokeRecord(record);
   }
 
   revokeRecord(record) {
@@ -153,48 +171,74 @@ class TokenService extends AbstractTokenService {
       }
       await this.beforeRotationCommit();
       const record = live(this.db.findTokenByRefreshToken(current.refreshToken));
-      if (!record) {
+      if (!record || [record.familyId, next.familyId].some((id) => id && this.revokedFamilies.has(id))) {
         return undefined;
       }
-      this.db.saveToken(next);
+      this.store(next);
       record.revokedAt = new Date();
       record.rotatedAt = record.revokedAt;
       return next;
     });
   }
 
-  exchangeCode(authorizationCode, token) {
-    return this.db.withLock("code:" + authorizationCode.code, async () => {
-      if (!this.db.findAuthorizationCode(authorizationCode.code)) {
-        return undefined;
+  async hasLiveRefreshToken(familyId) {
+    const now = Date.now();
+    return this.db.findTokens((record) =>
+      live(record) &&
+      record.familyId === familyId &&
+      record.refreshToken &&
+      (!record.refreshTokenExpiresAt || record.refreshTokenExpiresAt.getTime() > now)
+    ).length > 0;
+  }
+
+  async isWithinReplayGrace(tombstone, graceSeconds) {
+    const record = this.db.findTokenByRefreshToken(tombstone.refreshToken);
+    if (!record || !record.rotatedAt) {
+      return false;
+    }
+    return Date.now() - record.rotatedAt.getTime() <= graceSeconds * 1000;
+  }
+
+  exchangeCode(code, authorizationCode, token) {
+    return this.db.withLock("code:" + code, async () => {
+      if (!this.db.findAuthorizationCode(code)) {
+        return { kind: "claimed" };
       }
       await this.beforeExchangeCommit();
-      this.db.saveToken(token);
-      this.db.deleteAuthorizationCode(authorizationCode.code);
-      return token;
+      if (!this.db.findAuthorizationCode(code)) {
+        return { kind: "claimed" };
+      }
+      this.store({ ...token, code });
+      this.db.deleteAuthorizationCode(code);
+      return { kind: "exchanged", token };
     });
   }
 
   revokeCode(code, client, codeVerifierHash) {
     return this.db.withLock("code:" + code, async () => {
-      const issued = this.db.findTokens((record) =>
-        record.code === code &&
-        (!client || record.client.id === client.id) &&
-        (!codeVerifierHash || record.codeVerifierHash === codeVerifierHash)
-      );
-      let revoked = false;
+      const issued = this.db.findTokens((record) => record.code === code);
+      if (issued.length === 0) {
+        return false;
+      }
+      if (client && issued[0].client.id !== client.id) {
+        return false;
+      }
+      if (codeVerifierHash !== undefined && issued[0].codeVerifierHash !== codeVerifierHash) {
+        return false;
+      }
       for (const record of issued) {
-        revoked = this.revokeRecord(record) || revoked;
+        this.revokeRecord(record);
         if (record.familyId) {
-          revoked = (await this.revokeFamily(record.familyId)) || revoked;
+          await this.revokeFamily(record.familyId);
         }
       }
-      return revoked;
+      return true;
     });
   }
 
   revokeFamily(familyId) {
     return this.db.withLock("family:" + familyId, async () => {
+      this.revokedFamilies.add(familyId);
       let revoked = false;
       for (const record of this.db.findTokens((r) => r.familyId === familyId)) {
         revoked = this.revokeRecord(record) || revoked;
@@ -203,15 +247,30 @@ class TokenService extends AbstractTokenService {
     });
   }
 
+  async revokeByUser(userId) {
+    const owned = (record) => record.user && record.user.id === userId;
+    const families = new Set(
+      this.db.findTokens((record) => owned(record) && record.familyId).map((record) => record.familyId)
+    );
+    let revoked = false;
+    for (const familyId of families) {
+      revoked = (await this.revokeFamily(familyId)) || revoked;
+    }
+    for (const record of this.db.findTokens(owned)) {
+      revoked = this.revokeRecord(record) || revoked;
+    }
+    return revoked;
+  }
+
   async beforeRotationCommit() {}
 
   async beforeExchangeCommit() {}
 }
 
-class AuthorizationCodeService extends AbstractAuthorizationCodeService {
-  constructor(db, options) {
-    super(options);
+class AuthorizationCodeService {
+  constructor(db, options = {}) {
     this.db = db;
+    this.expiresAt = authorizationCodeServiceDefaults(options).expiresAt;
   }
 
   async generateCode() {
@@ -228,8 +287,7 @@ class AuthorizationCodeService extends AbstractAuthorizationCodeService {
     return authorizationCode;
   }
 
-  async revoke(authorizationCode) {
-    const code = typeof authorizationCode === "string" ? authorizationCode : authorizationCode.code;
+  async revoke(code) {
     return this.db.withLock("code:" + code, async () => this.db.deleteAuthorizationCode(code));
   }
 }
@@ -237,6 +295,8 @@ class AuthorizationCodeService extends AbstractAuthorizationCodeService {
 module.exports = {
   AuthorizationCodeService,
   ClientService,
-  TokenService,
+  TokenStore,
   UserService,
+  tokenGenerator,
+  tokenPolicy,
 };

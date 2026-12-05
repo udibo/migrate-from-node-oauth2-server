@@ -13,8 +13,10 @@ const grants = require("@udibo/oauth2/server/authorization");
 const {
   AuthorizationCodeService,
   ClientService,
-  TokenService,
+  TokenStore,
   UserService,
+  tokenGenerator,
+  tokenPolicy,
 } = require("./model");
 const DB = require("./db");
 const seed = require("./seed");
@@ -30,21 +32,24 @@ function lifetime(variable, fallback) {
 const issuer = process.env.ISSUER || `http://localhost:${process.env.PORT || 8080}`;
 const clientService = new ClientService(db);
 const userService = new UserService(db);
-const tokenService = new TokenService(db, {
-  accessTokenLifetime: lifetime("ACCESS_TOKEN_LIFETIME", 60 * 60),
-  refreshTokenLifetime: lifetime("REFRESH_TOKEN_LIFETIME", 60 * 60 * 24 * 14),
-});
+const tokenService = new TokenStore(db);
 const authorizationCodeService = new AuthorizationCodeService(db, {
   lifetime: lifetime("AUTHORIZATION_CODE_LIFETIME", 5 * 60),
 });
-
-function grantServices() {
-  return { clientService, tokenService, authorizationCodeService };
-}
+const services = {
+  clientService,
+  tokenService,
+  authorizationCodeService,
+  tokenPolicy: tokenPolicy({
+    accessTokenLifetime: lifetime("ACCESS_TOKEN_LIFETIME", 60 * 60),
+    refreshTokenLifetime: lifetime("REFRESH_TOKEN_LIFETIME", 60 * 60 * 24 * 14),
+  }),
+  tokenGenerator: tokenGenerator(),
+};
 
 const oauth = new ExpressAuthorizationServer({
   resolve: () => ({
-    services: { clientService, tokenService },
+    services,
     issuer,
     authorizationEndpoint: issuer + "/oauth/authorize",
     tokenEndpoint: issuer + "/oauth/token",
@@ -54,8 +59,8 @@ const oauth = new ExpressAuthorizationServer({
   canIntrospectToken: (client, token) =>
     client.confidential === true && client.id === token.client.id,
   grants: {
-    authorization_code: new grants.AuthorizationCodeGrant({ resolve: grantServices }),
-    refresh_token: new grants.RefreshTokenGrant({ resolve: grantServices }),
+    authorizationCode: new grants.AuthorizationCodeGrant({ allowRefreshToken: true }),
+    refreshToken: new grants.RefreshTokenGrant(),
   },
 });
 

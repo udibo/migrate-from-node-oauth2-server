@@ -10,7 +10,7 @@ import {
   runCodeExchangeContractTests,
   runTokenReaderContractTests,
   runTokenRotationContractTests,
-  runTokenServiceContractTests,
+  runTokenStoreContractTests,
   runUserServiceContractTests,
 } from "@udibo/oauth2/testing/contract";
 import DB from "../db.js";
@@ -36,7 +36,7 @@ async function addClient(service, client, secret, ownerUserId) {
   });
 }
 
-class HeldTokenService extends model.TokenService {
+class HeldTokenStore extends model.TokenStore {
   constructor(store, barriers) {
     super(store);
     this.barriers = barriers;
@@ -56,7 +56,7 @@ async function makeServices(barriers) {
   return {
     userService: new model.UserService(db),
     clientService: new model.ClientService(db),
-    tokenService: barriers ? new HeldTokenService(db, barriers) : new model.TokenService(db),
+    tokenService: barriers ? new HeldTokenStore(db, barriers) : new model.TokenStore(db),
     authorizationCodeService: new model.AuthorizationCodeService(db),
   };
 }
@@ -71,7 +71,7 @@ runClientServiceContractTests({ makeServices: () => makeServices(), addUser, add
 
 runAuthorizationCodeServiceContractTests({ makeServices: () => makeServices(), addUser, addClient, makeUser });
 
-runTokenServiceContractTests({ makeServices: () => makeServices(), addUser, addClient, makeUser });
+runTokenStoreContractTests({ makeServices: () => makeServices(), addUser, addClient, makeUser });
 
 runTokenRotationContractTests({ makeServices, addUser, addClient, makeUser });
 
@@ -93,7 +93,7 @@ runTokenReaderContractTests({
     });
     const valid = await services.tokenService.save(token("read write"));
     const revoked = await services.tokenService.save(token("read"));
-    await services.tokenService.revoke(revoked);
+    await services.tokenService.revoke(revoked.accessToken, "access_token");
     return {
       reader: services.tokenService,
       validAccessToken: valid.accessToken,

@@ -382,7 +382,7 @@ describe("authorization", () => {
     const response = await authorizeRequest(
       authorizeParams({ redirect_uri: "http://attacker.example/callback" })
     );
-    assert.equal(response.status, 401);
+    assert.equal(response.status, 400);
     assert.equal(response.headers.get("location"), null);
     assert.equal((await response.json()).error, "unauthorized_client");
   });
@@ -391,7 +391,7 @@ describe("authorization", () => {
     const response = await authorizeRequest(
       authorizeParams({ redirect_uri: OTHER_CLIENT.redirectUri })
     );
-    assert.equal(response.status, 401);
+    assert.equal(response.status, 400);
     assert.equal(response.headers.get("location"), null);
     assert.equal((await response.json()).error, "unauthorized_client");
   });
@@ -489,8 +489,8 @@ describe("code exchange", () => {
     const result = await json(
       await exchangeCode(code, { client: OTHER_CLIENT, redirectUri: CLIENT.redirectUri })
     );
-    assert.equal(result.status, 401);
-    assert.equal(result.body.error, "invalid_client");
+    assert.equal(result.status, 400);
+    assert.equal(result.body.error, "invalid_grant");
     const retry = await json(await exchangeCode(code));
     assert.equal(retry.status, 400);
     assert.equal(retry.body.error, "invalid_grant");
@@ -642,8 +642,8 @@ describe("refresh", () => {
   test("refuses a refresh token presented by another client", async () => {
     const tokens = await userTokens();
     const result = await json(await refresh(tokens.refresh_token, { client: OTHER_CLIENT }));
-    assert.equal(result.status, 401);
-    assert.equal(result.body.error, "invalid_client");
+    assert.equal(result.status, 400);
+    assert.equal(result.body.error, "invalid_grant");
     assert.equal((await refresh(tokens.refresh_token)).status, 200);
   });
 
