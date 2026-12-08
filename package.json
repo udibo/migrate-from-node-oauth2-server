@@ -9,7 +9,7 @@
     "test:contract": "vitest run"
   },
   "dependencies": {
-    "@udibo/oauth2": "0.99.2",
+    "@udibo/oauth2": "0.114.2",
     "body-parser": "1.20.9",
     "cors": "2.8.6",
     "dotenv": "16.6.1",

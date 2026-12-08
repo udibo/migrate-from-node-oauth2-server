@@ -744,7 +744,7 @@ describe("revocation and introspection", () => {
     assert.deepEqual(other.body, { active: false });
   });
 
-  test("describes nothing to a public client, even its own token", async () => {
+  test("refuses a public client, even about its own token", async () => {
     const params = authorizeParams({
       client_id: PUBLIC_CLIENT.id,
       redirect_uri: PUBLIC_CLIENT.redirectUri,
@@ -763,7 +763,8 @@ describe("revocation and introspection", () => {
     const result = await json(
       await post("/oauth/introspect", { token: tokens.body.access_token, client_id: PUBLIC_CLIENT.id })
     );
-    assert.deepEqual(result.body, { active: false });
+    assert.equal(result.status, 401);
+    assert.equal(result.body.error, "invalid_client");
   });
 
   test("publishes its metadata", async () => {

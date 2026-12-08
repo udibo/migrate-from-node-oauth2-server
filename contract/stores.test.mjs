@@ -3,7 +3,7 @@
  * contract suites. Every case starts from an empty store.
  */
 
-import { BasicScope } from "@udibo/oauth2/server";
+import { Scope } from "@udibo/oauth2/server";
 import {
   runAuthorizationCodeServiceContractTests,
   runClientServiceContractTests,
@@ -89,7 +89,7 @@ runTokenReaderContractTests({
       accessTokenExpiresAt: new Date(Date.now() + 60_000),
       client,
       user,
-      scope: new BasicScope(scope),
+      scope: new Scope(scope),
     });
     const valid = await services.tokenService.save(token("read write"));
     const revoked = await services.tokenService.save(token("read"));

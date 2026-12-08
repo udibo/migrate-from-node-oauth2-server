@@ -122,7 +122,7 @@ and `@node-oauth/oauth2-server` with
 
 The app stays CommonJS. It loads the package, which is ESM only, with
 `require()`, and that is why it needs Node.js 22.12 or later. Step 1 pins
-`@udibo/oauth2` 0.99.2 and every other dependency to an exact version.
+`@udibo/oauth2` 0.114.2 and every other dependency to an exact version.
 
 ### Grants
 
@@ -201,7 +201,8 @@ authorization.
   are new, and so is the metadata document at
   `/.well-known/oauth-authorization-server`. A client can revoke only its own
   tokens, and introspection answers only a confidential client asking about a
-  token issued to it; anyone else gets `{"active":false}`.
+  token issued to it. Another confidential client gets `{"active":false}`,
+  and a public client is refused with 401 `invalid_client`.
 - **A code or refresh token issued to another client is refused with 400
   `invalid_grant`**, as RFC 6749 §5.2 specifies and step 0 answered, and the
   code is spent.
@@ -242,21 +243,25 @@ splits the old model by job, and `index.js` hands each piece to the server's
 - `tokenPolicy()` decides each token's scope and lifetimes, spreading the
   package's `defaultTokenPolicy`.
 - `tokenGenerator()` mints the token strings.
-- `AuthorizationCodeService` stores codes and implements
-  `AuthorizationCodeServiceInterface`, taking its expiry from
+
+Tokens and codes reach the stores as `Secret` values, which print as
+`[REDACTED]`. The stores keep each one's `expose()` text and wrap it in a new
+`Secret` when they read it back.
+- `AuthorizationCodeService` stores codes and implements the package's
+  `AuthorizationCodeService` interface, taking its expiry from
   `authorizationCodeServiceDefaults`.
-- `ClientService` implements `ClientServiceInterface`.
+- `ClientService` implements the package's `ClientService` interface.
 
 | `@node-oauth/oauth2-server` 5.x model method | `@udibo/oauth2` equivalent | Notes |
 | --- | --- | --- |
-| `getAccessToken(accessToken)` | `TokenReaderInterface.getToken(accessToken)` | What `protect()` calls. Returns `undefined` for a revoked token. The resource server checks the expiry itself. |
-| `getClient(clientId, clientSecret)` | `ClientServiceInterface.get(id)` and `getAuthenticated(id, secret)` | One method became two: `get` looks up a client with no credential, as `/authorize` does. `getAuthenticated` checks one: a confidential client only with its correct secret, compared in constant time, and a public client only when it presents none. |
+| `getAccessToken(accessToken)` | `TokenReader.getToken(accessToken)` | What `protect()` calls. Returns `undefined` for a revoked token. The resource server checks the expiry itself. |
+| `getClient(clientId, clientSecret)` | `ClientService.get(id)` and `getAuthenticated(id, secret)` | One method became two: `get` looks up a client with no credential, as `/authorize` does. `getAuthenticated` checks one: a confidential client only with its correct secret, compared in constant time, and a public client only when it presents none. |
 | `getUser(username, password)` | No equivalent | Only the password grant calls it. The authorization form uses `UserService.getAuthenticated`, and `authenticateUser` uses its `get(id)`. |
-| `getUserFromClient(client)` | `ClientServiceInterface.getUser(client)` | Only client credentials calls it, which step 1 does not offer. It returns the user a client acts for, if any; the seeded clients have none. |
+| `getUserFromClient(client)` | `ClientService.getUser(client)` | Only client credentials calls it, which step 1 does not offer. It returns the user a client acts for, if any; the seeded clients have none. |
 | `saveToken(token, client, user)` | `save(token)`, `saveRefreshToken(token)`, `exchangeCode(code, authorizationCode, token)`, `rotate(current, next)` | The code grant calls `exchangeCode`, which claims the code and stores the token in one step, answering `exchanged`, or `claimed` when the code was already spent. The refresh grant calls `rotate`. `save` and `saveRefreshToken` store any other first issuance, without and with a refresh token. |
 | `getRefreshToken(refreshToken)` | `getRefreshToken(refreshToken)` | Returns live tokens only, with `familyId`. Revoked and rotated-out tokens come from `getRevokedRefreshToken`. |
 | `revokeToken(token)` | `rotate(current, next)` for a refresh, and `revoke(value, tokenType)` for revocation | `oauth2-server` called `revokeToken` to spend the old refresh token before saving the new one, and step 0's deleted only the access token. `rotate` spends the old pair and stores the new one in one step, holding a lock on the rotation family. `revoke` serves `POST /oauth/revoke`, which `oauth2-server` 5.x does not have. |
-| `saveAuthorizationCode(code, client, user)` | `AuthorizationCodeServiceInterface.save(authorizationCode)` | Also stores the PKCE challenge and method, which step 0's model dropped. |
+| `saveAuthorizationCode(code, client, user)` | `AuthorizationCodeService.save(authorizationCode)` | Also stores the PKCE challenge and method, which step 0's model dropped. |
 | `getAuthorizationCode(authorizationCode)` | `get(code)` | |
 | `revokeAuthorizationCode(code)` | `revoke(code)`, or `exchangeCode` on the token service | It must answer `true` only for the call that removed a live code. |
 | `validateScope(user, client, scope)` | `tokenPolicy().acceptedScope(client, user, scope)` | Same job: refuse a scope outside `read` and `write`, and give a request without one `read`. It answers a decision, `{ kind: "accept" }`, `{ kind: "grant", scope }` or `{ kind: "reject" }`. The arguments come in a different order, and the scope is a `BasicScope`, not the array of strings 5.x passes. |

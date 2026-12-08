@@ -1,5 +1,5 @@
 const crypto = require("crypto");
-const { BasicScope } = require("@udibo/oauth2/server");
+const { Scope, Secret } = require("@udibo/oauth2/server");
 const {
   authorizationCodeServiceDefaults,
   defaultTokenPolicy,
@@ -31,11 +31,32 @@ function live(record) {
   return record && !record.revokedAt ? record : undefined;
 }
 
+// Secrets print as [REDACTED], so the in-memory records hold their exposed
+// text and every read wraps it again.
+function exposed(value) {
+  return value instanceof Secret ? value.expose() : value;
+}
+
+function toRecord(token) {
+  const record = { ...token, accessToken: exposed(token.accessToken) };
+  for (const field of ["refreshToken", "code"]) {
+    if (token[field] !== undefined) {
+      record[field] = exposed(token[field]);
+    }
+  }
+  return record;
+}
+
 function toToken(record) {
   if (!record) {
     return undefined;
   }
   const { id, revokedAt, ...token } = record;
+  for (const field of ["accessToken", "refreshToken", "code"]) {
+    if (token[field] !== undefined) {
+      token[field] = new Secret(token[field]);
+    }
+  }
   return token;
 }
 
@@ -94,7 +115,7 @@ function tokenPolicy(lifetimes) {
     async acceptedScope(client, user, scope) {
       const requested = scope ? scope.toString().split(" ").filter(Boolean) : [];
       if (requested.length === 0) {
-        return user ? { kind: "grant", scope: new BasicScope(defaultScope) } : { kind: "accept" };
+        return user ? { kind: "grant", scope: new Scope(defaultScope) } : { kind: "accept" };
       }
       return requested.every((s) => enabledScopes.includes(s)) ? { kind: "accept" } : { kind: "reject" };
     },
@@ -128,10 +149,10 @@ class TokenStore {
   }
 
   async save(token) {
-    if (typeof token.refreshToken === "string") {
+    if (token.refreshToken !== undefined) {
       throw new TypeError("save takes no refresh token; use saveRefreshToken");
     }
-    this.db.saveToken(token);
+    this.db.saveToken(toRecord(token));
     return token;
   }
 
@@ -141,7 +162,7 @@ class TokenStore {
   }
 
   store(token) {
-    const record = this.db.saveToken(token);
+    const record = this.db.saveToken(toRecord(token));
     if (token.familyId && this.revokedFamilies.has(token.familyId)) {
       record.revokedAt = new Date();
     }
@@ -166,11 +187,11 @@ class TokenStore {
   rotate(current, next) {
     const familyId = current.familyId || next.familyId;
     return this.db.withLock("family:" + familyId, async () => {
-      if (!live(this.db.findTokenByRefreshToken(current.refreshToken))) {
+      if (!live(this.db.findTokenByRefreshToken(exposed(current.refreshToken)))) {
         return undefined;
       }
       await this.beforeRotationCommit();
-      const record = live(this.db.findTokenByRefreshToken(current.refreshToken));
+      const record = live(this.db.findTokenByRefreshToken(exposed(current.refreshToken)));
       if (!record || [record.familyId, next.familyId].some((id) => id && this.revokedFamilies.has(id))) {
         return undefined;
       }
@@ -192,7 +213,7 @@ class TokenStore {
   }
 
   async isWithinReplayGrace(tombstone, graceSeconds) {
-    const record = this.db.findTokenByRefreshToken(tombstone.refreshToken);
+    const record = this.db.findTokenByRefreshToken(exposed(tombstone.refreshToken));
     if (!record || !record.rotatedAt) {
       return false;
     }
@@ -279,11 +300,11 @@ class AuthorizationCodeService {
 
   async get(code) {
     const stored = this.db.findAuthorizationCode(code);
-    return stored ? { ...stored } : undefined;
+    return stored ? { ...stored, code: new Secret(stored.code) } : undefined;
   }
 
   async save(authorizationCode) {
-    this.db.saveAuthorizationCode({ ...authorizationCode });
+    this.db.saveAuthorizationCode({ ...authorizationCode, code: exposed(authorizationCode.code) });
     return authorizationCode;
   }
 
