@@ -1157,10 +1157,10 @@ missing and passes without running the tests.
 | Step | Node.js | Recorded step run |
 | --- | --- | --- |
 | `step-0-upstream` | 22 and 24 (CI), 26 (local) | 2026-11-05 |
-| `step-1-udibo-package` | 22 and 24 (CI), 26 (local) | 2026-12-05 |
-| `step-2-udibo-idp` | 22 and 24 (CI), 26 (local), against the local identity provider | 2026-12-05 |
-| `step-3-user-import` | 22 and 24 (CI), 26 (local), against the local identity provider; 26 against a local Udibo development server on 2026-11-06, with `@udibo/oauth2` 0.46.0 | 2026-12-05 |
-| `step-4-password-migration` | 22 and 24 (CI), 26 (local); 26 against a local Udibo development server on 2026-12-02, with `@udibo/oauth2` 0.46.0 | 2026-12-05 |
+| `step-1-udibo-package` | 22 and 24 (CI), 26 (local) | 2026-12-08, `@udibo/oauth2` 0.114.2 |
+| `step-2-udibo-idp` | 22 and 24 (CI), 26 (local), against the local identity provider | 2026-12-08, `@udibo/oauth2` 0.114.2 |
+| `step-3-user-import` | 22 and 24 (CI), 26 (local), against the local identity provider; 26 against a local Udibo development server on 2026-11-06, with `@udibo/oauth2` 0.46.0 | 2026-12-08, `@udibo/oauth2` 0.114.2 |
+| `step-4-password-migration` | 22 and 24 (CI), 26 (local); 26 against a local Udibo development server on 2026-12-02, with `@udibo/oauth2` 0.46.0 | 2026-12-08, `@udibo/oauth2` 0.114.2 |
 
 With `@udibo/oauth2` 0.46.0, [main CI](https://github.com/udibo/migrate-from-node-oauth2-server/actions/runs/46569069906) at `e0c72e2` exported both users from the in-memory example’s seed on Node 22 and 24. The [November 30 hosted-tenant run](https://github.com/udibo/migrate-from-node-oauth2-server/actions/runs/46492543588) exercised the configured development tenant (43 passed, 3 skipped). The November 6 import and password upgrade above were verified by hand on a local development server.
 
