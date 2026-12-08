@@ -71,14 +71,14 @@ function sessionAuthRequests(req) {
   const has = (state) => Object.prototype.hasOwnProperty.call(pending(), state);
 
   return {
-    get: (state) => (has(state) ? pending()[state] : null),
+    get: (state) => (has(state) ? oauthClient.restoreAuthRequestRecord(pending()[state]) : null),
     set(state, record) {
       const records = (req.session.authRequests = pending());
       const states = Object.keys(records);
       for (const old of states.slice(0, Math.max(0, states.length - MAX_PENDING_SIGN_INS + 1))) {
         delete records[old];
       }
-      records[state] = record;
+      records[state] = oauthClient.storedAuthRequestRecord(record);
     },
     take(state) {
       if (!has(state)) {
@@ -86,7 +86,7 @@ function sessionAuthRequests(req) {
       }
       const record = pending()[state];
       delete pending()[state];
-      return record;
+      return oauthClient.restoreAuthRequestRecord(record);
     },
     delete(state) {
       if (has(state)) {
@@ -222,7 +222,7 @@ async function completeSignIn(req) {
     const result = await client.exchangeAuthorizationCode(code, state, {
       authRequestStorage: authRequests,
     });
-    return { result, claims: await userInfo(result.tokens.accessToken) };
+    return { result, claims: await userInfo(result.tokens.accessToken.expose()) };
   } catch (error) {
     if (oauthClient.isOAuth2Error(error) || error instanceof NoSubject) {
       return undefined;
@@ -244,7 +244,7 @@ app.get("/callback", async (req, res, next) => {
       id: signedIn.claims.sub,
       username: signedIn.claims.preferred_username || signedIn.claims.sub,
     };
-    req.session.idToken = signedIn.result.tokens.idToken;
+    req.session.idToken = signedIn.result.tokens.idToken?.expose();
     res.redirect(localPath(signedIn.result.returnTo) || "/home");
   } catch (error) {
     next(error);
