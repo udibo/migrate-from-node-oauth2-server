@@ -10,7 +10,7 @@
     "password-check": "node --env-file-if-exists=.env password-check.js"
   },
   "dependencies": {
-    "@udibo/oauth2": "0.114.2",
+    "@udibo/oauth2": "0.126.0",
     "bcryptjs": "3.0.3",
     "cors": "2.8.6",
     "ejs": "5.0.2",
