@@ -28,6 +28,7 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
+      - run: node --test .github/scripts/oauth2.test.mjs
       - run: npm ci
       # The tests start the local identity provider from idp.json on a free
       # port and stop it when they finish.
